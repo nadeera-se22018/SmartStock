@@ -125,6 +125,14 @@ public class GlobalExceptionHandler {
             "The request body is malformed.", request, List.of());
     }
 
+    @ExceptionHandler(FeatureNotImplementedException.class)
+    public ResponseEntity<ErrorResponse> handleNotImplemented(
+        FeatureNotImplementedException exception, HttpServletRequest request
+    ) {
+        return response(HttpStatus.NOT_IMPLEMENTED, ErrorCode.NOT_IMPLEMENTED.name(),
+            exception.getMessage(), request, List.of());
+    }
+
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public ResponseEntity<ErrorResponse> handleTypeMismatch(
         MethodArgumentTypeMismatchException exception, HttpServletRequest request
@@ -152,6 +160,7 @@ public class GlobalExceptionHandler {
             case 403 -> "Access denied";
             case 404 -> "Resource not found";
             case 409 -> "Resource conflict";
+            case 501 -> "Not implemented";
             default -> "Internal server error";
         };
         ErrorResponse body = new ErrorResponse(

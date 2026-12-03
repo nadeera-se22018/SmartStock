@@ -128,15 +128,82 @@ ALTER TABLE suppliers ADD INDEX IF NOT EXISTS idx_suppliers_active (is_active);
 CREATE TABLE IF NOT EXISTS customers (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
     name VARCHAR(180) NOT NULL,
-    email VARCHAR(180),
+    email VARCHAR(255),
+    normalized_email VARCHAR(255),
     phone VARCHAR(50),
+    normalized_phone VARCHAR(15),
     address VARCHAR(500),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    version BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_customers_name (name),
-    INDEX idx_customers_phone (phone)
+    INDEX idx_customers_phone (phone),
+    INDEX idx_customers_active (is_active),
+    UNIQUE INDEX uk_customers_normalized_email (normalized_email),
+    UNIQUE INDEX uk_customers_normalized_phone (normalized_phone),
+    CONSTRAINT chk_customers_name_nonblank CHECK (CHAR_LENGTH(TRIM(name)) > 0),
+    CONSTRAINT chk_customers_phone_format CHECK (
+        phone IS NULL OR (
+            TRIM(phone) REGEXP '^[+]?[0-9(). -]+$'
+            AND normalized_phone IS NOT NULL
+            AND CHAR_LENGTH(normalized_phone) BETWEEN 7 AND 15
+        )
+    )
 ) ENGINE=InnoDB;
+
+ALTER TABLE customers MODIFY COLUMN email VARCHAR(255);
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS normalized_email VARCHAR(255);
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS normalized_phone VARCHAR(15);
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+UPDATE customers
+SET name = REGEXP_REPLACE(TRIM(name), '[[:space:]]+', ' '),
+    email = NULLIF(TRIM(email), ''),
+    phone = NULLIF(TRIM(phone), ''),
+    address = NULLIF(TRIM(address), ''),
+    updated_at = updated_at
+WHERE name <> REGEXP_REPLACE(TRIM(name), '[[:space:]]+', ' ')
+    OR (email IS NOT NULL AND (email <> TRIM(email) OR TRIM(email) = ''))
+    OR (phone IS NOT NULL AND (phone <> TRIM(phone) OR TRIM(phone) = ''))
+    OR (address IS NOT NULL AND (address <> TRIM(address) OR TRIM(address) = ''));
+UPDATE customers
+SET normalized_email = NULLIF(LOWER(TRIM(email)), ''),
+    updated_at = updated_at
+WHERE normalized_email IS NULL;
+UPDATE customers
+SET normalized_phone = NULLIF(REGEXP_REPLACE(TRIM(phone), '[^0-9]', ''), ''),
+    updated_at = updated_at
+WHERE normalized_phone IS NULL;
+
+SET @customers_name_check_exists = (
+    SELECT COUNT(*) FROM information_schema.check_constraints
+    WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_customers_name_nonblank'
+);
+SET @customers_name_check_sql = IF(
+    @customers_name_check_exists = 0,
+    'ALTER TABLE customers ADD CONSTRAINT chk_customers_name_nonblank CHECK (CHAR_LENGTH(TRIM(name)) > 0)',
+    'SELECT 1'
+);
+PREPARE customers_name_check_stmt FROM @customers_name_check_sql;
+EXECUTE customers_name_check_stmt;
+DEALLOCATE PREPARE customers_name_check_stmt;
+
+SET @customers_phone_check_exists = (
+    SELECT COUNT(*) FROM information_schema.check_constraints
+    WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_customers_phone_format'
+);
+SET @customers_phone_check_sql = IF(
+    @customers_phone_check_exists = 0,
+    'ALTER TABLE customers ADD CONSTRAINT chk_customers_phone_format CHECK (phone IS NULL OR (TRIM(phone) REGEXP ''^[+]?[0-9(). -]+$'' AND normalized_phone IS NOT NULL AND CHAR_LENGTH(normalized_phone) BETWEEN 7 AND 15))',
+    'SELECT 1'
+);
+PREPARE customers_phone_check_stmt FROM @customers_phone_check_sql;
+EXECUTE customers_phone_check_stmt;
+DEALLOCATE PREPARE customers_phone_check_stmt;
+
+ALTER TABLE customers ADD UNIQUE INDEX IF NOT EXISTS uk_customers_normalized_email (normalized_email);
+ALTER TABLE customers ADD UNIQUE INDEX IF NOT EXISTS uk_customers_normalized_phone (normalized_phone);
+ALTER TABLE customers ADD INDEX IF NOT EXISTS idx_customers_active (is_active);
 
 CREATE TABLE IF NOT EXISTS purchase_orders (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
