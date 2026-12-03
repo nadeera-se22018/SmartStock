@@ -2367,3 +2367,390 @@ Extend `GoodsReceivingTransactionTest` to verify:
 - [ ] Existing `schema.sql` evolution is accepted, or a repository-wide migration mechanism is selected.
 - [ ] Existing inventory rows are checked before adding arithmetic/reason constraints.
 - [ ] Sale and return integration remain owned by EPIC-07/08 and use the inventory transaction boundary.
+
+---
+
+# 19. Phase 4 Architecture — EPIC-06 Customer Management
+
+## 19.1 Scope and Boundaries
+
+EPIC-06 delivers:
+
+1. Customer create, read, search, update, and soft-deactivation operations.
+2. Case-insensitive email and normalized-phone duplicate detection, enforced by the database as well as the service.
+3. Paginated customer sales-history reads through a sales-owned boundary.
+4. Server-side authorization, validation, and the existing `ErrorResponse` contract.
+5. Service, controller, repository, and customer/sales boundary tests.
+
+The existing `schema.sql` already creates `customers`, and `sales.customer_id` already references it. Evolve that table and preserve the existing FK; do not create a second customer table or introduce a new migration framework for this epic.
+
+The customer module owns customer data and lifecycle only. EPIC-06 does not own sales, invoices, payments, return/refund calculations, or customer-specific sales writes. EPIC-07 owns those records and implements the customer sales-history read port. A sale may remain unassigned to a customer (`customer_id = NULL`) for walk-in sales, consistent with the existing schema. EPIC-07 must reject assigning an inactive customer to a new sale; existing sales remain linked and readable after customer deactivation.
+
+Preserve the feature-oriented layered design, constructor injection, immutable DTO-only HTTP boundary, `@Transactional` writes, `@Transactional(readOnly = true)` reads, common `ErrorResponse`, `PageResponse<T>`, and schema initialization conventions.
+
+## 19.2 Package Structure
+
+Add the following under `backend/src/main/java/com/smartstock/backend/customer/`:
+
+```text
+customer/
+├── controller/
+│   └── CustomerController.java
+├── dto/
+│   ├── CustomerCreateRequest.java
+│   ├── CustomerUpdateRequest.java
+│   ├── CustomerResponse.java
+│   ├── CustomerSearchCriteria.java
+│   └── CustomerSaleSummaryResponse.java
+├── entity/
+│   └── Customer.java
+├── mapper/
+│   └── CustomerMapper.java
+├── port/
+│   └── CustomerSalesHistoryReader.java
+├── repository/
+│   └── CustomerRepository.java
+└── service/
+    ├── CustomerService.java
+    └── CustomerServiceImpl.java
+```
+
+The port is owned by the customer API boundary; EPIC-07 supplies its implementation in the sales module. The customer service and controller must not import `Sale`, `SaleRepository`, or other sales persistence classes.
+
+## 19.3 Entity and Database Structure
+
+### `Customer` / `customers`
+
+Map the existing table. Use a scalar customer ID in sales-facing contracts; do not add a bidirectional `Customer.sales` JPA collection.
+
+```java
+@Entity
+@Table(
+    name = "customers",
+    indexes = {
+        @Index(name = "idx_customers_name", columnList = "name"),
+        @Index(name = "idx_customers_phone", columnList = "phone"),
+        @Index(name = "idx_customers_active", columnList = "is_active")
+    }
+)
+public class Customer {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false, length = 180)
+    private String name;
+
+    @Column(length = 255)
+    private String email;
+
+    @Column(name = "normalized_email", length = 255, unique = true)
+    private String normalizedEmail;
+
+    @Column(length = 50)
+    private String phone;
+
+    @Column(name = "normalized_phone", length = 15, unique = true)
+    private String normalizedPhone;
+
+    @Column(length = 500)
+    private String address;
+
+    @Column(name = "is_active", nullable = false)
+    private boolean active = true;
+
+    @Version
+    @Column(nullable = false)
+    private Long version;
+
+    @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false, insertable = false, updatable = false)
+    private Instant updatedAt;
+}
+```
+
+The table definition and field rules are:
+
+| Column | Type | Constraints and behavior |
+|---|---|---|
+| `id` | `BIGINT` | Primary key, auto-increment; response-only identity. |
+| `name` | `VARCHAR(180)` | Required, non-blank after trimming; display value is trimmed and internal whitespace is collapsed. Names are not unique because people can share names. |
+| `email` | `VARCHAR(255)` | Nullable display value; trim before storage. Blank input becomes `NULL`; validate format when present. |
+| `normalized_email` | `VARCHAR(255)` | Nullable, application-managed lowercase/trimmed key; unique across active and inactive customers. Never accepted from a request. |
+| `phone` | `VARCHAR(50)` | Nullable display value; trim before storage. Blank input becomes `NULL`. |
+| `normalized_phone` | `VARCHAR(15)` | Nullable, application-managed digits-only key; unique across active and inactive customers. Never accepted from a request. |
+| `address` | `VARCHAR(500)` | Nullable; trim when supplied, blank becomes `NULL`. |
+| `is_active` | `BOOLEAN` | Required, defaults to `TRUE`. Deactivation is soft; there is no hard-delete operation. |
+| `version` | `BIGINT` | Required, defaults to `0`; JPA `@Version` protects concurrent updates. |
+| `created_at` | `TIMESTAMP` | Required, database-generated and immutable through the entity. |
+| `updated_at` | `TIMESTAMP` | Required, database-updated and immutable through the entity. |
+
+Use controlled entity methods (`updateDetails(...)` and `deactivate()`), not unrestricted setters. `updateDetails` updates display and normalized contact fields together. There is no customer activation endpoint in this epic; a deactivated record cannot be reactivated through this API.
+
+### Contact normalization and database constraints
+
+1. **Email:** trim, lowercase with `Locale.ROOT`, and use the resulting string for both `normalized_email` and duplicate matching. Empty/whitespace-only values become `NULL`.
+2. **Phone:** accept digits and common display separators (`+`, spaces, `(`, `)`, `-`, `.`); trim, require one optional leading `+`, and require 7–15 digits. Store the trimmed input as `phone`; derive `normalized_phone` by removing the permitted separators and optional `+`, leaving digits only. Do not infer a country code or rewrite the display value.
+3. **Duplicate definition:** a customer conflicts when either supplied normalized contact equals the corresponding normalized contact of any other customer. If both are supplied, a collision on either one rejects the request. Name alone is not a duplicate key.
+4. **Inactive records:** remain part of duplicate checks and continue to reserve their contact keys. Deactivation must not permit a second customer to inherit the same contact and accidentally merge purchase histories.
+5. **Race safety:** add independent unique constraints on `normalized_email` and `normalized_phone`. MySQL permits multiple `NULL` values in a unique index, so customers may omit either or both contacts.
+6. Add a check constraint that `TRIM(name)` is non-empty. Do not rely on service-side `exists` checks as the only duplicate protection.
+
+The existing `customers` table currently has `name VARCHAR(180)`, `email VARCHAR(180)`, `phone VARCHAR(50)`, `address VARCHAR(500)`, `is_active`, timestamps, and name/phone indexes. For clean installs, update its `CREATE TABLE IF NOT EXISTS` definition to the target schema above. For existing databases, extend `schema.sql` idempotently: widen `email` to 255, add nullable normalized columns and `version` with default `0`, backfill normalized contacts (blank values become `NULL`), then add unique indexes and the name check. Before adding unique indexes, audit existing rows for invalid phone values and normalized email/phone collisions and resolve them explicitly; do not silently discard or overwrite contact data. Preserve `sales.customer_id` and its FK.
+
+Add or retain indexes:
+
+```text
+idx_customers_name             (name)
+idx_customers_phone             (phone)
+idx_customers_active            (is_active)
+uk_customers_normalized_email   (normalized_email)
+uk_customers_normalized_phone   (normalized_phone)
+```
+
+The unique indexes serve both as lookup indexes and race-safe constraints. JPA schema auto-DDL remains disabled; entity mappings must match the evolved SQL schema.
+
+## 19.4 Repository Queries
+
+```java
+public interface CustomerRepository
+        extends JpaRepository<Customer, Long>, JpaSpecificationExecutor<Customer> {
+
+    Optional<Customer> findByIdAndActiveTrue(Long id);
+
+    boolean existsByNormalizedEmail(String normalizedEmail);
+    boolean existsByNormalizedEmailAndIdNot(String normalizedEmail, Long id);
+    boolean existsByNormalizedPhone(String normalizedPhone);
+    boolean existsByNormalizedPhoneAndIdNot(String normalizedPhone, Long id);
+}
+```
+
+Use `findById` for detail, update, deactivation, and history lookup so inactive customers remain addressable. `findByIdAndActiveTrue` is for EPIC-07’s sale-creation validation only.
+
+Implement customer search with a Spring Data `Specification` (or equivalent database-side query), never by loading all customers and filtering in Java:
+
+```text
+search matches LOWER(name) containing the trimmed lowercase search term
+        OR normalized_phone containing the digits-only search term;
+active = true by default; explicit active=false searches inactive records only
+page and size are applied by the database
+```
+
+If the search term contains no phone digits, omit the phone predicate. If the normalized phone term is empty, do not generate a match-all `LIKE '%%'` predicate. An omitted `active` value at the repository level means no status predicate, but the HTTP criteria default it to `true`.
+
+Duplicate checks must be update-aware: use `existsByNormalizedEmailAndIdNot` and/or `existsByNormalizedPhoneAndIdNot` for updates, skipping contact checks for normalized `NULL`. Translate unique-index races to the same stable `409 CUSTOMER_CONTACT_ALREADY_EXISTS` conflict used by the pre-check. Search must use a fixed sort allowlist (`name`, `createdAt`, `updatedAt`, `phone`), with `name` ascending as default and `id` as a stable tie-breaker.
+
+## 19.5 DTO Contracts
+
+Use immutable Java records. Do not expose entities, normalized keys, or sales persistence state.
+
+```java
+public record CustomerCreateRequest(
+    @NotBlank @Size(max = 180) String name,
+    @Email @Size(max = 255) String email,
+    @Size(max = 50) String phone,
+    @Size(max = 500) String address
+) {}
+
+public record CustomerUpdateRequest(
+    @NotBlank @Size(max = 180) String name,
+    @Email @Size(max = 255) String email,
+    @Size(max = 50) String phone,
+    @Size(max = 500) String address
+) {}
+
+public record CustomerSearchCriteria(
+    String search, Boolean active, int page, int size, String sort
+) {}
+
+public record CustomerResponse(
+    Long id,
+    String name,
+    String email,
+    String phone,
+    String address,
+    boolean active,
+    Long version,
+    Instant createdAt,
+    Instant updatedAt
+) {}
+
+public record CustomerSaleSummaryResponse(
+    Long saleId,
+    String invoiceNumber,
+    Instant saleDate,
+    String status,
+    BigDecimal totalAmount
+) {}
+```
+
+For optional contact fields, blank values must be converted to `NULL` before email/phone format validation. Use a nullable/blank-aware validation constraint or a small dedicated normalizer/validator; do not make a valid customer fail merely because an optional field was submitted as whitespace. Phone syntax and normalized digit-count validation occur in the service after trimming. The server owns `id`, normalized contacts, `active`, `version`, and timestamps. Request DTOs do not declare these fields; configure JSON mapping to reject client-supplied server-managed properties, and verify they cannot alter persisted state.
+
+`CustomerSaleSummaryResponse.totalAmount` is the persisted invoice total, not a customer-service calculation. History rows include non-cancelled sale states (`COMPLETED`, `PARTIALLY_RETURNED`, `RETURNED`) and exclude `CANCELLED`. Returned invoices remain visible with their original sale total; return/refund netting belongs to EPIC-08. Do not add a lifetime-spend aggregate in EPIC-06.
+
+## 19.6 Mapper
+
+Create `CustomerMapper` as a `@Component`. It maps customer request/display fields to the entity and entity fields to `CustomerResponse`. It must not access repositories, implement normalization/duplicate policy, or calculate sales history.
+
+## 19.7 Service Contract and Transaction Rules
+
+```java
+public interface CustomerService {
+    CustomerResponse create(CustomerCreateRequest request);
+    CustomerResponse getById(Long id);
+    PageResponse<CustomerResponse> search(CustomerSearchCriteria criteria);
+    CustomerResponse update(Long id, CustomerUpdateRequest request);
+    void deactivate(Long id);
+    PageResponse<CustomerSaleSummaryResponse> getSalesHistory(
+        Long customerId, int page, int size, String sort
+    );
+}
+```
+
+Implementation rules:
+
+- Apply `@Transactional` to create, update, and deactivate; apply `@Transactional(readOnly = true)` to detail, search, and history reads.
+- Normalize/validate all request fields in the service before duplicate checks and persistence. Ensure update uniqueness checks exclude the current customer.
+- Reject duplicate normalized email or phone as `DuplicateResourceException` with stable code `CUSTOMER_CONTACT_ALREADY_EXISTS`. Do not include the existing customer's name, ID, or contact value in the error detail.
+- Map a database unique-key race on either customer contact constraint to that same `409` response; unrelated integrity failures continue through the shared database exception handler.
+- Missing IDs return `ResourceNotFoundException` / `404 RESOURCE_NOT_FOUND`.
+- Deactivation only sets `is_active=false`; it does not delete or detach any sale. Repeated deactivation is idempotent and returns `204`.
+- History first verifies that the customer exists, including when inactive, then delegates to `CustomerSalesHistoryReader`.
+- Validate `page >= 0`, `1 <= size <= 100`, and an allowlisted sort. Do not trust a client-supplied sort property to build a JPA `Sort`.
+
+## 19.8 Customer Sales-History Boundary with EPIC-07
+
+The customer module owns the inbound port and response contract:
+
+```java
+public interface CustomerSalesHistoryReader {
+    PageResponse<CustomerSaleSummaryResponse> getSalesHistory(
+        Long customerId, int page, int size, String sort
+    );
+}
+```
+
+EPIC-07 implements this port in its sales module (for example `SalesCustomerHistoryAdapter`) using a database-side projection over `sales`. The read query filters by `sales.customer_id`, excludes `CANCELLED`, selects only `id`, `invoice_number`, `sale_date`, `status`, and `total_amount`, and returns a stable paginated order (default `sale_date DESC, id DESC`). The sales adapter owns the query and status semantics; the customer module must not query or join `sales`, `sale_items`, `payments`, or returns directly.
+
+The history endpoint is a read-only projection, not a second sales API. It does not expose line items, payment data, cashier data, or mutation operations. It remains available for inactive customers so historical sales are not hidden by deactivation.
+
+EPIC-06 may define the port and endpoint contract before EPIC-07 is available, but must not return a fabricated empty page. If the sales adapter is not yet wired, the endpoint responds `501 NOT_IMPLEMENTED`; EPIC-07 removes that temporary behavior by supplying the adapter. The cross-module integration test must prove the real adapter is used and the temporary unsupported response is no longer reachable after EPIC-07 integration.
+
+## 19.9 REST API Contract
+
+Base path: `/api/customers`.
+
+| Method and path | Behavior | Success |
+|---|---|---|
+| `POST /api/customers` | Create customer | `201 CustomerResponse`, `Location: /api/customers/{id}` |
+| `GET /api/customers/{id}` | Read active or inactive customer | `200 CustomerResponse` |
+| `GET /api/customers` | Search/list customers | `200 PageResponse<CustomerResponse>` |
+| `PUT /api/customers/{id}` | Replace editable customer details | `200 CustomerResponse` |
+| `PATCH /api/customers/{id}/deactivate` | Soft-deactivate customer | `204 No Content` |
+| `GET /api/customers/{id}/sales-history` | Read paginated sales history through EPIC-07 port | `200 PageResponse<CustomerSaleSummaryResponse>` |
+
+Search parameters:
+
+```text
+search=<name or phone fragment>
+active=true                 default; false returns inactive customers
+page=0                      default, must be >= 0
+size=20                     default, range 1..100
+sort=name                   allowlist: name, createdAt, updatedAt, phone
+```
+
+History parameters:
+
+```text
+page=0
+size=20
+sort=saleDate,desc           allowlist: saleDate, invoiceNumber, totalAmount
+```
+
+History sort defaults to sale date descending and always adds `saleId DESC` as a tie-breaker. Reject invalid pagination or sort values with `400 VALIDATION_FAILED`.
+
+Use the shared `ErrorResponse`; do not introduce customer-specific error JSON:
+
+| Failure | Status/code |
+|---|---|
+| Invalid/missing name, malformed email/phone, invalid page/size/sort | `400 VALIDATION_FAILED` |
+| Missing customer | `404 RESOURCE_NOT_FOUND` |
+| Email or phone matches another customer; including a concurrent unique-key race | `409 CUSTOMER_CONTACT_ALREADY_EXISTS` |
+| Unauthenticated request | `401 AUTHENTICATION_REQUIRED` |
+| Authenticated but unauthorized role | `403 ACCESS_DENIED` |
+| Sales-history port not yet implemented/wired | `501 NOT_IMPLEMENTED` |
+| Optimistic-lock conflict | `409 CONCURRENT_MODIFICATION` |
+
+## 19.10 Authorization
+
+Require authentication and enforce method-level authorization with the existing Spring Security method-security configuration:
+
+| Operation | Roles |
+|---|---|
+| Customer create, read, search, update, deactivate | `ADMIN`, `SALES_STAFF` |
+| Customer sales history | `ADMIN`, `SALES_STAFF` |
+| Sales-history adapter/query | Invoked only through the authorized customer service; no separately exposed endpoint |
+| Customer hard delete | Not exposed |
+
+`MANAGER` and `INVENTORY_STAFF` receive no customer access by default. Frontend hiding is not authorization. Do not accept a role, customer actor, or authorization scope from request JSON. EPIC-07 independently authorizes sale creation and validates that a supplied customer ID exists and is active.
+
+## 19.11 Testing Requirements
+
+### `CustomerServiceTest`
+
+- Successful create trims/collapses name whitespace, normalizes email, and preserves trimmed phone display form.
+- Missing/blank name, malformed email, malformed phone, phone digit count below 7 or above 15, and fields over their limits are rejected.
+- Null, blank, and whitespace-only optional contacts persist as `NULL`.
+- Duplicate email alone, duplicate phone alone, both contacts conflicting, and duplicates held by inactive customers are rejected.
+- Update permits unchanged own contacts, rejects a contact owned by another customer, and excludes its own ID from duplicate checks.
+- Duplicate unique-index race maps to the stable customer contact conflict without exposing another customer's details.
+- Read/update/deactivate of a missing customer returns not found.
+- Deactivation is soft, idempotent, and preserves the customer identity and sales-history lookup.
+- Search defaults to active customers, supports explicit inactive search, matches names case-insensitively and phones by normalized digits, and applies validated pagination/sort.
+- History validates customer existence including inactive customers, delegates to the port, and never invokes sales persistence directly.
+
+### `CustomerControllerTest`
+
+Use `@WebMvcTest` with method security:
+
+- Verify `201`, `200`, `204`, `400`, `404`, `409`, `401`, `403`, and the temporary `501` history behavior where applicable.
+- Verify creation `Location`, response DTO fields, pagination envelope, and existing `ErrorResponse` shape.
+- Verify email/phone validation, optional blank-to-null behavior, and that normalized contact keys/version/timestamps/active state cannot be supplied to mutate server state.
+- Verify all customer routes permit `ADMIN` and `SALES_STAFF` and deny `MANAGER`, `INVENTORY_STAFF`, and unauthenticated callers.
+- Verify no hard-delete or activation endpoint is exposed.
+- Verify sales-history sort allowlist, page bounds, inactive-customer history visibility, and no response fields beyond the summary DTO.
+
+### `CustomerRepositoryTest`
+
+Use MySQL-compatible integration tests:
+
+- Unique normalized email and normalized phone constraints, including multiple `NULL` contacts.
+- Case/whitespace-insensitive email matching and phone separator/leading-plus normalization.
+- Active and inactive records both reserve contact keys.
+- Name nonblank constraint and FK compatibility with existing `sales.customer_id`.
+- Database-side case-insensitive name/phone search, active filters, stable pagination, and sort restrictions at the service boundary.
+- `@Version` optimistic-lock behavior.
+- Existing customer data backfill preserves display contacts; pre-existing normalized collisions are identified before unique indexes are installed.
+
+### Customer/EPIC-07 contract tests
+
+- Sales adapter filters by customer ID, excludes cancelled sales, and includes completed, partially returned, and returned invoices.
+- History rows expose invoice number, sale date, persisted invoice total, and status; pagination/order are stable under equal timestamps.
+- Inactive customers retain their historical results; the customer service returns 404 only when the customer ID does not exist.
+- Customer module has no direct dependency on sales entities/repositories; sale creation rejects inactive customer IDs and continues to allow a null customer for walk-in sales.
+- With the EPIC-07 adapter wired, customer history returns real sales projections rather than `501` or an empty success-shaped fallback.
+
+## 19.12 Definition of Ready for EPIC-06
+
+- [ ] Existing `customers` schema is evolved in place; `sales.customer_id` and existing rows are preserved.
+- [ ] Duplicate policy is accepted: reject when either normalized email or normalized phone matches, including inactive customers.
+- [ ] Phone accepted characters and 7–15 digit normalized range are agreed.
+- [ ] Existing customer contact rows are audited before unique indexes are applied.
+- [ ] Search defaults to active customers; explicit `active=false` means inactive-only.
+- [ ] Customer API access is limited to `ADMIN` and `SALES_STAFF`.
+- [ ] Sales-history projection semantics (exclude cancelled; retain returned invoice totals) are agreed with EPIC-07/08.
+- [ ] EPIC-07 owns and implements `CustomerSalesHistoryReader`; no customer-side sales query or fabricated history is permitted.
+- [ ] Deactivation, not deletion, is confirmed; no activation endpoint is required.
+- [ ] MySQL-compatible schema, uniqueness-race, authorization, and customer/sales contract tests are listed for completion.
