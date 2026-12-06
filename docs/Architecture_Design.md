@@ -2754,3 +2754,473 @@ Use MySQL-compatible integration tests:
 - [ ] EPIC-07 owns and implements `CustomerSalesHistoryReader`; no customer-side sales query or fabricated history is permitted.
 - [ ] Deactivation, not deletion, is confirmed; no activation endpoint is required.
 - [ ] MySQL-compatible schema, uniqueness-race, authorization, and customer/sales contract tests are listed for completion.
+
+---
+
+# 20. Phase 4 Architecture — EPIC-07 Sales and Invoicing
+
+## 20.1 Scope and Boundaries
+
+EPIC-07 delivers:
+
+1. Atomic completed-sale creation with immutable product and price snapshots.
+2. Payment recording with append-only payment rows and protection against overpayment.
+3. Inventory deduction through the inventory-owned application boundary, with one `SALE` stock movement per sold product.
+4. Persisted invoice numbering and invoice data generated from committed sale snapshots.
+5. Paginated sales reads and the `CustomerSalesHistoryReader` implementation required by EPIC-06.
+6. Backend validation, role enforcement, idempotency, and service/web/repository/transaction tests.
+
+Sales owns sale documents, line snapshots, payment records, invoice numbers, and sales read projections. Inventory owns balances and stock movements. Customer owns customer lifecycle and the `CustomerSalesHistoryReader` port. Sales must not write inventory rows or movement entities directly, and customer code must not query sales tables.
+
+The repository already creates `sales`, `sale_items`, and `payments` in `schema.sql`, and `business_settings` already contains a global `tax_rate`, `invoice_prefix`, and `next_invoice_number`. EPIC-07 evolves these definitions in place and retains the existing MySQL `schema.sql` initialization convention; it does not add Flyway or a second set of sales tables.
+
+## 20.2 Package Structure
+
+Add the following under `backend/src/main/java/com/smartstock/backend/sales/`:
+
+```text
+sales/
+├── controller/
+│   └── SaleController.java
+├── dto/
+│   ├── SaleCreateRequest.java
+│   ├── SaleItemRequest.java
+│   ├── PaymentCreateRequest.java
+│   ├── SaleResponse.java
+│   ├── SaleItemResponse.java
+│   ├── PaymentResponse.java
+│   ├── SaleSearchCriteria.java
+│   └── InvoiceResponse.java
+├── entity/
+│   ├── Sale.java
+│   ├── SaleItem.java
+│   ├── Payment.java
+│   ├── SaleStatus.java
+│   ├── PaymentStatus.java
+│   └── PaymentMethod.java
+├── mapper/
+│   └── SaleMapper.java
+├── port/
+│   ├── SalesInventoryPort.java
+│   └── SaleStockLine.java
+├── repository/
+│   ├── SaleRepository.java
+│   ├── SaleItemRepository.java
+│   ├── PaymentRepository.java
+│   └── SalesHistoryProjection.java
+├── service/
+│   ├── SaleService.java
+│   ├── SaleServiceImpl.java
+│   ├── InvoiceNumberGenerator.java
+│   └── InvoiceRenderer.java
+└── adapter/
+    └── SalesCustomerHistoryAdapter.java
+```
+
+The inventory feature implements `SalesInventoryPort`, analogous to `InventoryReceivingPort`. `SalesCustomerHistoryAdapter` implements the existing `customer.port.CustomerSalesHistoryReader`. Neither adapter returns JPA entities across the feature boundary.
+
+## 20.3 Domain Decisions and Calculation Rules
+
+### Sale lifecycle and payment
+
+- Creating a sale immediately creates a `COMPLETED` sale and deducts its stock atomically. There is no draft sale or later sale edit in EPIC-07.
+- `COMPLETED` describes the sale/inventory transaction, not whether the customer has fully paid. `paymentStatus` is tracked separately as `UNPAID`, `PARTIALLY_PAID`, or `PAID`.
+- A sale may be created with zero or more initial tenders. Later tenders use the payment endpoint. Payment rows are append-only; corrections/refunds belong to EPIC-08 and must not edit or delete a payment.
+- Payment amount must be positive and no greater than the current amount due. Overpayment is not supported. `amountPaid` is maintained on the locked sale row in the same transaction as each payment row; `amountDue = totalAmount - amountPaid`.
+- `CANCELLED` remains in the shared sale status enum for EPIC-08/operational compatibility, but EPIC-07 exposes no sale cancellation endpoint. A completed sale is not physically deleted or cancelled to correct an error.
+
+### Price, discount, tax, and rounding
+
+- The client sends product IDs, quantities, optional per-line discount rates, and payment tenders. It never sends unit prices, costs, tax rates, line totals, subtotal, discount amounts, tax amounts, or total.
+- Unit selling price and cost price are read from active products while their product rows are locked, then persisted as sale-item snapshots. Later catalog price changes do not change an invoice or historical sale.
+- `business_settings.tax_rate` is the authoritative tax rate, interpreted as a percentage in the inclusive range `0..100`. The rate is read from the locked settings row and snapshotted on every sale item. Tax is exclusive and is calculated after discount. A zero settings rate means no tax is applied; the client cannot override it.
+- The request may supply `discountRate` per line as a percentage in the range `0..100`, defaulting to zero. `SALES_STAFF` may only submit zero; `ADMIN` and `MANAGER` may apply a discount. The service rechecks the authenticated role and the rate even if the request passes Bean Validation. Store the rate and computed amount as snapshots.
+- Quantity precision is at most four decimal places. Monetary fields use `DECIMAL(19,4)`. Rates use `DECIMAL(7,4)` as percentages. Reject excess scale or overflow; do not silently round quantities or rates.
+- Use `RoundingMode.HALF_UP` to scale each monetary calculation to four decimals before aggregation:
+
+```text
+lineSubtotal = quantity * unitPrice
+lineDiscount = lineSubtotal * discountRate / 100
+taxableAmount = lineSubtotal - lineDiscount
+lineTax = taxableAmount * taxRate / 100
+lineTotal = taxableAmount + lineTax
+
+saleSubtotal = sum(lineSubtotal)
+saleDiscountAmount = sum(lineDiscount)
+saleTaxAmount = sum(lineTax)
+saleTotal = saleSubtotal - saleDiscountAmount + saleTaxAmount
+```
+
+- Aggregate the already rounded line amounts; never recalculate a historical sale from current products or current settings. No additional order-level discount, shipping, surcharge, or tax override is introduced in this epic.
+- For an initial sale containing tenders, each amount must be positive and the sum may be less than or equal to `saleTotal`. The service derives `paymentStatus` from the persisted amount paid. No unapproved overpayment or implicit cash change is accepted.
+
+## 20.4 Entity and Table Definitions
+
+All three entities use controlled domain methods, constructor injection in their services, and no unrestricted entity setters. Relationships are `LAZY`; DTOs, not entities, cross HTTP boundaries. `@Version` protects sale-row updates, while row locks serialize inventory and payment changes.
+
+### `Sale` / `sales`
+
+| Field | SQL definition | Rule |
+|---|---|---|
+| `id` | `BIGINT` primary key, auto-increment | Server identity. |
+| `customer_id` | Nullable `BIGINT`, FK to `customers.id` | Optional for walk-in sales; a supplied customer must be active at creation. |
+| `cashier_id` | Required `BIGINT`, FK to `users.id` | Derived from the authenticated principal. |
+| `invoice_number` | `VARCHAR(50)` not null, unique | Allocated under the business-settings row lock. |
+| `idempotency_key` | Nullable `VARCHAR(128)`, unique | Required on create; unique constraint is the concurrency authority. |
+| `request_hash` | Nullable `CHAR(64)` | SHA-256 of canonical request fields; required iff the idempotency key is set. |
+| `status` | Existing enum `COMPLETED`, `PARTIALLY_RETURNED`, `RETURNED`, `CANCELLED` | New sale starts `COMPLETED`; return transitions are owned by EPIC-08. |
+| `payment_status` | Enum `UNPAID`, `PARTIALLY_PAID`, `PAID` | Derived from total and amount paid. |
+| `sale_date` | `TIMESTAMP` not null, default current timestamp | Server time in UTC; not client supplied. |
+| `subtotal`, `discount_amount`, `tax_amount`, `total_amount` | `DECIMAL(19,4)` not null | Backend-computed immutable totals. |
+| `amount_paid` | `DECIMAL(19,4)` not null default zero | Updated only alongside a `Payment` insert under the sale row lock. |
+| `currency_code` | `CHAR(3)` not null | Snapshot from business settings. |
+| `business_name_snapshot` | `VARCHAR(180)` not null | Invoice business identity snapshot. |
+| `business_address_snapshot` | `VARCHAR(500)` nullable | Invoice snapshot. |
+| `business_phone_snapshot` | `VARCHAR(50)` nullable | Invoice snapshot. |
+| `business_email_snapshot` | `VARCHAR(180)` nullable | Invoice snapshot. |
+| `customer_name_snapshot` | `VARCHAR(180)` nullable | Snapshot when a customer is assigned. |
+| `customer_email_snapshot` | `VARCHAR(255)` nullable | Snapshot when available. |
+| `customer_address_snapshot` | `VARCHAR(500)` nullable | Snapshot when available. |
+| `notes` | `TEXT` nullable | Optional, bounded by request validation. |
+| `version` | `BIGINT` not null default zero | JPA `@Version`. |
+| `created_at`, `updated_at` | Database-managed `TIMESTAMP` | Audit timestamps; not client writable. |
+
+Constraints and indexes:
+
+```text
+UNIQUE(invoice_number)
+UNIQUE(idempotency_key)
+FK(customer_id) -> customers(id)
+FK(cashier_id) -> users(id)
+CHECK(subtotal >= 0 AND discount_amount >= 0 AND tax_amount >= 0
+      AND total_amount >= 0 AND amount_paid >= 0 AND amount_paid <= total_amount)
+CHECK((idempotency_key IS NULL AND request_hash IS NULL)
+      OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL))
+INDEX(customer_id, sale_date)
+INDEX(cashier_id, sale_date)
+INDEX(status, sale_date)
+INDEX(sale_date)
+```
+
+Maintain `payment_status` consistently in the service: `UNPAID` when `amount_paid = 0`, `PAID` when it equals `total_amount`, otherwise `PARTIALLY_PAID`. The database check constrains monetary ranges; service tests verify the derived enum matches those values.
+
+### `SaleItem` / `sale_items`
+
+| Field | SQL definition | Rule |
+|---|---|---|
+| `id` | `BIGINT` primary key, auto-increment | Server identity. |
+| `sale_id` | Required `BIGINT`, FK to `sales.id` | Parent sale. |
+| `product_id` | Required `BIGINT`, FK to `products.id` | Retained for stock/report joins; products are deactivated, not deleted. |
+| `product_sku_snapshot` | `VARCHAR(80)` not null | Stable invoice/report display. |
+| `product_name_snapshot` | `VARCHAR(180)` not null | Stable invoice/report display. |
+| `quantity` | `DECIMAL(19,4)` not null | Greater than zero, maximum four fractional digits. |
+| `unit_price`, `cost_price` | `DECIMAL(19,4)` not null | Snapshot from the locked product; non-negative. Cost is for reporting, never supplied by the client. |
+| `discount_rate`, `tax_rate` | `DECIMAL(7,4)` not null default zero | Percentage snapshots in `0..100`. |
+| `line_subtotal`, `discount_amount`, `tax_amount`, `line_total` | `DECIMAL(19,4)` not null | Backend-calculated rounded amounts with `line_total = line_subtotal - discount_amount + tax_amount`. |
+| `created_at` | Database-managed `TIMESTAMP` | Immutable creation time. |
+
+Constraints and indexes:
+
+```text
+FK(sale_id) -> sales(id)
+FK(product_id) -> products(id)
+UNIQUE(sale_id, product_id)
+CHECK(quantity > 0 AND unit_price >= 0 AND cost_price >= 0)
+CHECK(discount_rate BETWEEN 0 AND 100 AND tax_rate BETWEEN 0 AND 100)
+CHECK(discount_amount >= 0 AND discount_amount <= line_subtotal
+      AND tax_amount >= 0 AND line_total >= 0)
+INDEX(product_id, sale_id)
+```
+
+The service rejects repeated product IDs in one create request to satisfy the unique line constraint; the caller must combine quantities before submitting. `SaleItem` rows are immutable after sale creation.
+
+### `Payment` / `payments`
+
+| Field | SQL definition | Rule |
+|---|---|---|
+| `id` | `BIGINT` primary key, auto-increment | Server identity. |
+| `sale_id` | Required `BIGINT`, FK to `sales.id` | Parent sale. |
+| `recorded_by` | Required `BIGINT`, FK to `users.id` | Authenticated actor, never request JSON. |
+| `payment_method` | Enum `CASH`, `CARD`, `BANK_TRANSFER`, `OTHER` | Exact public values. |
+| `amount` | `DECIMAL(19,4)` not null | Positive and no greater than due at insertion. |
+| `paid_at` | `TIMESTAMP` not null, default current timestamp | Server time, not client supplied in EPIC-07. |
+| `reference_number` | Nullable `VARCHAR(100)` | Optional provider/terminal reference; sensitive payment credentials are never stored. |
+| `idempotency_key` | Nullable `VARCHAR(128)`, unique | Required for payment endpoint retries. |
+| `request_hash` | Nullable `CHAR(64)` | Required iff payment key is set; hashes sale ID, method, amount, and reference. |
+| `created_at` | Database-managed `TIMESTAMP` | Immutable creation time. |
+
+Constraints and indexes:
+
+```text
+FK(sale_id) -> sales(id)
+FK(recorded_by) -> users(id)
+CHECK(amount > 0)
+CHECK((idempotency_key IS NULL AND request_hash IS NULL)
+      OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL))
+UNIQUE(idempotency_key)
+INDEX(sale_id, paid_at, id)
+```
+
+Payment rows are append-only. `PaymentRepository` must not expose update/delete operations.
+
+### Schema evolution
+
+Update the existing `CREATE TABLE` definitions for clean databases and add idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` statements for existing installs. Preserve the existing foreign keys and status values. Add any new `CHECK` constraints using the same `information_schema`-guarded prepared-DDL pattern already used for customer and stock-movement constraints. Audit/backfill existing sales before making newly required snapshot or payment columns non-null; do not silently fabricate invoice history. Existing rows may retain a null idempotency key and request hash.
+
+## 20.5 Inventory Transaction and Concurrency Contract
+
+The sales write path is one transaction from sale insertion through inventory movements and initial payments. The inventory adapter uses `@Transactional(propagation = Propagation.MANDATORY)` and propagates all failures; it must never commit independently or use `REQUIRES_NEW`.
+
+Authoritative create sequence:
+
+1. Validate DTO shape, idempotency key, four-decimal quantity/rate precision, non-empty lines, no duplicate product IDs, and tender values. Canonicalize request fields and calculate the SHA-256 request hash.
+2. Perform a read-only idempotency lookup. Matching hash returns the existing sale; a different hash returns `409 IDEMPOTENCY_KEY_REUSED`.
+3. Begin the transactional command. Resolve the authenticated user and, if supplied, an active customer. Lock all product rows in ascending product ID order using `ProductRepository.findByIdForUpdate`; reject missing or inactive products. These locks stabilize product active state, selling price, cost price, SKU, and name snapshots.
+4. Read and lock the singleton `business_settings` row. Use its tax rate, currency, business identity, invoice prefix, and next invoice number for the sale snapshots and number allocation. Settings updates must use this same row lock.
+5. Compute every line and sale total in the service from locked product/settings values. Validate discount authority and that no arithmetic exceeds supported SQL precision. Validate any initial payments against the computed total.
+6. Persist the sale and sale items with the idempotency key/hash and generated invoice number. Flush where needed to obtain `sale_id` before invoking inventory.
+7. Call `SalesInventoryPort.deductForSale(saleId, cashierId, lines)` once with product IDs and aggregate quantities. Inventory re-locks product IDs in ascending order (the same transaction already owns those locks), then locks the matching `InventoryBalance` rows. For missing balance rows, fail with insufficient stock; a product without a balance has zero available quantity and is not implicitly provisioned by a sale.
+8. For each product, reject if requested quantity exceeds `quantity_on_hand - quantity_reserved`. Decrease on-hand by the exact quantity and append one `SALE` movement with positive magnitude, `reference_type='SALE'`, `reference_id=sale_id`, actor cashier, and `quantity_after = quantity_before - quantity`. Do not partially fulfill a sale.
+9. Insert initial payment rows, update `amount_paid` and `payment_status`, and increment `business_settings.next_invoice_number` in the same transaction. Commit only after every sale, item, movement, and payment write succeeds.
+
+All inventory writers retain the global lock order `product rows ascending by ID` then `inventory balance rows ascending by product ID`. The inventory service checks available quantity, not merely on-hand quantity, so reserved stock cannot be sold. The database stock-movement equation/check constraints and balance constraints remain authoritative backstops; `@Version` remains a second defense. On any failure, the transaction rolls back sale, invoice allocation, payments, balance changes, and movements together.
+
+`SalesInventoryPort` contract:
+
+```java
+public interface SalesInventoryPort {
+    void deductForSale(Long saleId, Long performedByUserId, List<SaleStockLine> lines);
+}
+
+public record SaleStockLine(Long productId, BigDecimal quantity) {}
+```
+
+The inventory implementation is an adapter into the existing inventory service/application boundary. Sales must not write `InventoryBalance` or `StockMovement` directly, and there is no generic movement-type endpoint.
+
+## 20.6 Idempotency and Duplicate-Sale Prevention
+
+- `POST /api/sales` requires an `Idempotency-Key` header of 36–128 characters (UUID recommended). The value is stored on `sales` with a unique constraint. No key is accepted in the JSON body.
+- The canonical request hash includes customer ID, normalized note, sorted product IDs and quantities, discount rates, and initial payment methods/amounts/references. It excludes server-derived prices, tax, invoice number, actor, and timestamps.
+- A retry with the same key and hash returns the original persisted sale with `200 OK`; the same key with a different hash returns `409 IDEMPOTENCY_KEY_REUSED`. It never deducts stock or records payments a second time.
+- A pre-check improves the common retry path but is not the concurrency guarantee. If two same-key requests race, the unique index selects one winner. The losing write transaction must roll back completely. Catch the duplicate-key failure outside the transactional command boundary, then read the committed sale in a fresh read-only transaction and compare hashes before replaying or returning conflict. Do not query for the winner inside a transaction already marked rollback-only.
+- Distinct keys for concurrent sales of the same stock serialize on the product row and then balance row. The second transaction sees the committed balance and fails with `409 INVENTORY_STOCK_INSUFFICIENT` rather than overselling.
+- Payment retries use a separate required key on `POST /api/sales/{id}/payments`, stored uniquely on the payment row. Apply the same hash-match replay/conflict behavior. Lock the sale row before calculating due or inserting a payment.
+- Database unique constraints are authoritative; application `exists` checks alone are not sufficient. Map recognized duplicate-key conflicts to stable domain error codes without leaking SQL details.
+
+## 20.7 Invoice Numbering and Invoice Contract
+
+`InvoiceNumberGenerator` reads the single `business_settings` row using a pessimistic write lock. It formats the current prefix and counter as `{prefix}-{counter padded to at least 6 digits}` (for example `INV-000042`), increments `next_invoice_number`, and returns the formatted value. Allocation occurs inside the sale transaction; failed sales roll the increment back. `invoice_number` has a unique index as a final guard. Fail startup/operation clearly if zero or multiple settings rows exist; do not silently pick an arbitrary business configuration.
+
+The canonical invoice is a read-only projection of persisted snapshots, not a recalculation from current product, customer, tax, or business settings:
+
+```java
+public record InvoiceResponse(
+    String invoiceNumber,
+    Instant issuedAt,
+    String currencyCode,
+    InvoiceBusinessResponse business,
+    InvoiceCustomerResponse customer,
+    List<InvoiceLineResponse> lines,
+    BigDecimal subtotal,
+    BigDecimal discountAmount,
+    BigDecimal taxAmount,
+    BigDecimal totalAmount,
+    BigDecimal amountPaid,
+    BigDecimal amountDue,
+    List<PaymentResponse> payments
+) {}
+```
+
+`InvoiceBusinessResponse` carries the business name, address, phone, and email snapshots. `InvoiceCustomerResponse` is nullable for walk-in sales and otherwise carries the customer name/email/address snapshots. Each `InvoiceLineResponse` carries the product SKU/name snapshots, quantity, unit price, discount rate/amount, tax rate/amount, and line total. Amounts and payments are read from persisted sale/payment rows. Returned goods and refunds are represented by EPIC-08 return/credit documents; EPIC-07 must not rewrite the original invoice lines or totals.
+
+Expose JSON at `GET /api/sales/{id}/invoice`. For print/download, expose `GET /api/sales/{id}/invoice.pdf`, rendered server-side from the same `InvoiceResponse` snapshot using Apache PDFBox (or the approved existing PDF renderer if one is introduced before implementation). Return `application/pdf` and `Content-Disposition: attachment; filename="{invoiceNumber}.pdf"`. PDF output must not run a fresh price/tax calculation. Invoice data and PDF are available only to authorized sales readers.
+
+## 20.8 Repositories and Application Services
+
+```java
+public interface SaleRepository extends JpaRepository<Sale, Long>, JpaSpecificationExecutor<Sale> {
+    Optional<Sale> findByIdempotencyKey(String idempotencyKey);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select s from Sale s where s.id = :id")
+    Optional<Sale> findLockedById(@Param("id") Long id);
+
+    @EntityGraph(attributePaths = {"customer", "cashier", "items", "items.product", "payments"})
+    @Query("select s from Sale s where s.id = :id")
+    Optional<Sale> findWithDetailsById(@Param("id") Long id);
+}
+
+public interface SaleItemRepository extends JpaRepository<SaleItem, Long> {
+    List<SaleItem> findBySaleIdOrderById(Long saleId);
+}
+
+public interface PaymentRepository extends Repository<Payment, Long> {
+    <S extends Payment> S save(S payment);
+    Optional<Payment> findByIdempotencyKey(String idempotencyKey);
+    List<Payment> findBySaleIdOrderByPaidAtAscIdAsc(Long saleId);
+
+    @Query("select coalesce(sum(p.amount), 0) from Payment p where p.sale.id = :saleId")
+    BigDecimal sumAmountBySaleId(@Param("saleId") Long saleId);
+}
+```
+
+Use pageable database-side sale search with allowlisted filters/sorts; never load all sales and filter in Java. History is projected in SQL. Avoid destructive `delete` methods on payment repositories. Sale and line writes are exclusively service-owned.
+
+`SaleService` operations:
+
+```java
+SaleCommandResult create(SaleCreateRequest request, String idempotencyKey);
+SaleResponse getById(Long id);
+PageResponse<SaleResponse> search(SaleSearchCriteria criteria);
+PaymentCommandResult recordPayment(Long saleId, PaymentCreateRequest request, String idempotencyKey);
+InvoiceResponse getInvoice(Long saleId);
+byte[] renderInvoicePdf(Long saleId);
+```
+
+Use a transactional command bean or an outer replay facade plus transactional worker so duplicate-key handling and replay lookup occur after rollback in a fresh transaction. Write operations use `@Transactional`; detail/search/invoice/history reads use `@Transactional(readOnly = true)`. Mappers only map snapshots and entities; all pricing, authorization-sensitive discount checks, stock rules, invoice numbering, and payment due checks belong to application services.
+
+## 20.9 DTO Contracts
+
+Use immutable Java records, `BigDecimal`, and Bean Validation. Reject unknown/server-managed JSON fields rather than accepting caller-supplied actors, prices, totals, tax, status, invoice number, payment status, snapshots, or timestamps.
+
+```java
+public record SaleCreateRequest(
+    Long customerId,
+    @NotEmpty @Size(max = 100) List<@Valid SaleItemRequest> items,
+    @Size(max = 2000) String notes,
+    @Size(max = 20) List<@Valid PaymentCreateRequest> payments
+) {}
+
+public record SaleItemRequest(
+    @NotNull @Positive Long productId,
+    @NotNull @DecimalMin(value = "0.0001") BigDecimal quantity,
+    @DecimalMin("0.0000") @DecimalMax("100.0000") BigDecimal discountRate
+) {}
+
+public record PaymentCreateRequest(
+    @NotNull PaymentMethod paymentMethod,
+    @NotNull @DecimalMin(value = "0.0001") BigDecimal amount,
+    @Size(max = 100) String referenceNumber
+) {}
+```
+
+The service applies defaults (`discountRate=0`, null optional collections to empty only if the binding contract explicitly allows it), trims references/notes, rejects duplicate product IDs, enforces quantity/rate/amount precision and supported DECIMAL range, and validates initial payment sum against the computed total. Initial payments and the sale are persisted in the sale transaction.
+
+`SaleResponse` contains sale ID, invoice number, sale status, payment status, sale date, optional customer ID and snapshot display name, cashier ID/display name, currency, immutable totals, amount paid/due, item responses, payment responses, and created/updated timestamps. It contains no entity relation or password/role internals.
+
+`SaleSearchCriteria` supports optional `customerId`, `cashierId`, `status`, `paymentStatus`, inclusive `from`/`to` instants, page, size, and sort. Pagination is `page >= 0`, `1 <= size <= 100`; sort is allowlisted to `saleDate`, `invoiceNumber`, `totalAmount`, and `createdAt`, with `saleDate,desc` default and `id,desc` tie-breaker.
+
+## 20.10 REST API Contract
+
+Base path: `/api/sales`.
+
+| Method and path | Behavior | Success |
+|---|---|---|
+| `POST /api/sales` | Create sale, deduct inventory, optionally record initial tenders; requires `Idempotency-Key` | `201 SaleResponse`, `Location: /api/sales/{id}` |
+| Replayed identical `POST /api/sales` | Return the original committed sale | `200 SaleResponse` |
+| `GET /api/sales` | Paginated filtered search | `200 PageResponse<SaleResponse>` |
+| `GET /api/sales/{id}` | Read sale and payment summary | `200 SaleResponse` |
+| `POST /api/sales/{id}/payments` | Record an additional tender; requires `Idempotency-Key` | `201 PaymentResponse`; identical replay `200` |
+| `GET /api/sales/{id}/invoice` | Canonical invoice snapshot | `200 InvoiceResponse` |
+| `GET /api/sales/{id}/invoice.pdf` | Render snapshot as downloadable PDF | `200 application/pdf` |
+
+There is no sale update/delete, line edit, payment update/delete, generic stock mutation, or cancellation endpoint. Invalid states/amounts use the shared `ErrorResponse` contract:
+
+| Failure | Status/code |
+|---|---|
+| Malformed request, invalid precision, date range, status, or sort | `400 VALIDATION_FAILED` |
+| Missing sale, customer, or product | `404 RESOURCE_NOT_FOUND` |
+| Inactive customer/product, insufficient available stock, or overpayment | `409` with stable codes such as `SALE_CUSTOMER_INACTIVE`, `SALE_PRODUCT_INACTIVE`, `INVENTORY_STOCK_INSUFFICIENT`, `PAYMENT_EXCEEDS_AMOUNT_DUE` |
+| Same idempotency key with different payload | `409 IDEMPOTENCY_KEY_REUSED` |
+| Invoice number/database unique conflict or optimistic conflict | `409 DUPLICATE_RESOURCE` / `409 CONCURRENT_MODIFICATION` |
+| Unauthenticated/unauthorized | `401 AUTHENTICATION_REQUIRED` / `403 ACCESS_DENIED` |
+
+Add stable error codes through the existing exception types and `GlobalExceptionHandler`; do not return controller-specific JSON or raw database messages.
+
+## 20.11 Authorization
+
+Enforce with method-level `@PreAuthorize` under the existing `@EnableMethodSecurity` configuration:
+
+| Operation | Roles |
+|---|---|
+| Create sale | `ADMIN`, `MANAGER`, `SALES_STAFF` |
+| Apply non-zero line discount | `ADMIN`, `MANAGER` only; checked against authenticated authorities in the service |
+| Read/list sale, payments, invoice/PDF | `ADMIN`, `MANAGER`, `SALES_STAFF` |
+| Record payment | `ADMIN`, `MANAGER`, `SALES_STAFF` |
+| Inventory deduction | Invoked only by the authorized sale transaction through `SalesInventoryPort`; no inventory REST endpoint for `SALE` |
+| Customer history adapter | Invoked through the customer API's existing `ADMIN`, `SALES_STAFF` authorization; no separate public adapter endpoint |
+
+`INVENTORY_STAFF` has no sales/customer access by default. Cashier/recorder IDs come from the JWT-authenticated `User`, never JSON or query parameters. Authorization failures remain `403`; do not disguise them as missing records.
+
+## 20.12 Customer Sales-History Integration
+
+Implement `SalesCustomerHistoryAdapter implements CustomerSalesHistoryReader` in the sales feature. Its repository query filters by `customer_id`, excludes `CANCELLED`, and returns the EPIC-06 contract fields `saleId`, `invoiceNumber`, `saleDate`, `status`, and persisted `totalAmount`. Include `COMPLETED`, `PARTIALLY_RETURNED`, and `RETURNED` sales, retaining the original invoice total after returns. Do not calculate net spend, refund values, or lifetime customer totals here.
+
+The adapter applies database pagination, allowlisted sort (`saleDate`, `invoiceNumber`, `totalAmount`), and deterministic `id DESC` tie-breaking, returning `PageResponse<CustomerSaleSummaryResponse>`. `CustomerService.getSalesHistory` remains responsible for confirming the customer exists, including inactive customers, before delegating. Once this adapter is wired, the existing optional-port `501 NOT_IMPLEMENTED` path must be unreachable in application integration tests. Do not return an empty success page as a placeholder.
+
+## 20.13 Testing Requirements
+
+### `SaleServiceTest`
+
+- Sale creation snapshots locked product names/SKUs, unit selling/cost prices, business settings, customer identity, tax rates, and calculated amounts.
+- Backend calculation covers no discount, authorized discount, forbidden `SALES_STAFF` discount, zero/non-zero tax, multiple lines, and every rounding boundary.
+- Client-supplied server-owned fields are rejected/ignored without changing persisted state.
+- Missing/inactive customer and missing/inactive products fail before commit; walk-in sale with null customer succeeds.
+- Duplicate product IDs, non-positive quantities/payments, excess precision/overflow, discounts/taxes outside `0..100`, and overpayment are rejected.
+- Payment status and `amountPaid` are correct for unpaid, partial, and fully paid sales; payment cannot exceed the remaining due.
+- Missing sale on detail/payment/invoice returns not found. Payment retries replay only for an identical request; conflicting key reuse fails.
+- Invoice content uses persisted snapshots and does not change after product, customer, tax, or business-setting edits.
+- Sale/item/payment writes and inventory port failure semantics are correct; service never writes inventory repositories directly.
+
+### `SaleControllerTest`
+
+Use `@WebMvcTest` with method security to verify:
+
+- `201`, `200` replay, `200` reads, `400`, `404`, `409`, `401`, and `403` responses and shared error shape.
+- Required/invalid idempotency headers, request Bean Validation, `Location`, pagination, date filters, status values, and sort allowlist.
+- ADMIN/MANAGER/SALES_STAFF access and INVENTORY_STAFF denial; only ADMIN/MANAGER can apply non-zero discount.
+- Unknown or server-owned JSON properties cannot set actor, product price, tax, totals, invoice number, status, or snapshots.
+- Invoice JSON and PDF content types, attachment filename, and response fields; no JPA entities or credentials leak.
+- No update/delete routes for completed sales or payments are exposed.
+
+### `SaleRepositoryTest`
+
+Use MySQL-compatible integration tests to verify:
+
+- Unique invoice number and sale/payment idempotency keys, including multiple null legacy keys.
+- Sale-item unique `(sale_id, product_id)`, FKs, amount/rate/quantity checks, and precision.
+- Pageable SQL filtering by customer, cashier, sale/payment status, date range, and stable ordering.
+- Locked sale updates serialize payment due calculation; concurrent payments cannot overpay.
+- Existing sales rows remain readable after schema evolution and customer/product deactivation.
+
+### `SaleInventoryTransactionTest`
+
+Use real MySQL transactions/locking to verify:
+
+- A successful sale commits sale, items, payments, inventory balance reduction, and one `SALE` movement per product together with the correct actor/reference/before/after values.
+- A failure on any product, movement insert, payment insert, or invoice constraint rolls back every write and does not consume an invoice number.
+- Two distinct concurrent sales cannot sell the same available units; one succeeds and the other fails without negative or reserved-stock consumption.
+- Identical concurrent sale idempotency keys produce one sale, one set of payments, and one set of stock movements; conflicting payload reuse returns `409`.
+- Product locks and balance locks are acquired in ascending product ID order; a sale with a missing balance is treated as zero stock.
+- Concurrent payment requests against one sale serialize, and the sum can never exceed `total_amount`.
+
+### Invoice and customer-history contract tests
+
+- Invoice JSON/PDF use the same stored immutable sale snapshots and exact four-decimal amounts.
+- Invoice number allocation is unique and ordered by the settings counter under concurrent creates.
+- `SalesCustomerHistoryAdapter` returns actual database projections, excludes cancelled sales, retains returned/partially returned invoice totals, supports pagination/sort, and is reached through the existing customer port.
+- Inactive customers remain eligible for historical reads but cannot be attached to a new sale.
+
+## 20.14 Definition of Ready for EPIC-07
+
+- [ ] Four-decimal quantity/money scale and `HALF_UP` monetary rounding are accepted.
+- [ ] Global `business_settings.tax_rate` is the MVP tax authority; tax is exclusive and applied after line discount.
+- [ ] Non-zero discounts are manager/admin-only; sales staff can create undiscounted sales.
+- [ ] Completed sales may be unpaid or partially paid; overpayment is rejected and payment status is separate from sale/return status.
+- [ ] Required create-sale and payment idempotency headers and replay semantics are accepted.
+- [ ] `business_settings` remains a single settings row and its row lock is the invoice-counter authority.
+- [ ] Existing `sales`, `sale_items`, and `payments` are evolved in place; schema backfill and existing-data compatibility are planned.
+- [ ] Inventory implements `SalesInventoryPort` in the same transaction with product-then-balance lock ordering.
+- [ ] Invoice snapshots and PDF rendering strategy are accepted; returns/refunds create separate EPIC-08 records rather than rewriting the invoice.
+- [ ] `CustomerSalesHistoryReader` is implemented by sales and verified through the customer API.
+- [ ] MySQL concurrency, idempotency, payment, invoice, authorization, and cross-feature transaction tests are included before EPIC-07 is considered complete.
