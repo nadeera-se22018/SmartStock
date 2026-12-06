@@ -23,6 +23,7 @@ import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.purchasing.port.InventoryReceivingResult;
 import com.smartstock.backend.purchasing.port.PurchaseReceiptLine;
+import com.smartstock.backend.sales.port.SaleStockLine;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -253,6 +254,63 @@ public class InventoryServiceImpl implements InventoryService {
             resultingOnHand.put(entry.getKey(), after);
         }
         return new InventoryReceivingResult(resultingOnHand);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void deductForSale(Long saleId, Long performedByUserId, List<SaleStockLine> lines) {
+        if (saleId == null || saleId <= 0 || performedByUserId == null || performedByUserId <= 0
+            || lines == null || lines.isEmpty()) {
+            throw new InvalidRequestException("A valid sale, actor, and sale lines are required.");
+        }
+        Map<Long, BigDecimal> quantities = new TreeMap<>();
+        for (SaleStockLine line : lines) {
+            if (line.productId() == null || line.productId() <= 0) {
+                throw new InvalidRequestException("Sale product ids must be positive.");
+            }
+            validateQuantity(line.quantity());
+            quantities.merge(line.productId(), line.quantity(), BigDecimal::add);
+        }
+
+        Map<Long, Product> products = new TreeMap<>();
+        for (Long productId : quantities.keySet()) {
+            Product product = productRepository.findByIdForUpdate(productId).orElseThrow(() ->
+                new ResourceNotFoundException("PRODUCT_NOT_FOUND", "Product with id '" + productId + "' was not found.")
+            );
+            requireActiveProduct(product, "SALE_PRODUCT_INACTIVE", "Inactive products cannot be sold.");
+            products.put(productId, product);
+        }
+
+        for (Map.Entry<Long, BigDecimal> entry : quantities.entrySet()) {
+            Product product = products.get(entry.getKey());
+            InventoryBalance balance = inventoryBalanceRepository.findByProductIdForUpdate(entry.getKey())
+                .orElseThrow(() -> new BusinessRuleException(
+                    "INVENTORY_STOCK_INSUFFICIENT", "The product has no available inventory."
+                ));
+            BigDecimal before = balance.getQuantityOnHand();
+            BigDecimal after = before.subtract(entry.getValue());
+            if (after.compareTo(balance.getQuantityReserved()) < 0) {
+                throw new BusinessRuleException(
+                    "INVENTORY_STOCK_INSUFFICIENT", "The sale exceeds available inventory."
+                );
+            }
+            validateResultingQuantity(after);
+            balance.decreaseOnHand(entry.getValue());
+            inventoryBalanceRepository.save(balance);
+            stockMovementRepository.save(new StockMovement(
+                product,
+                performedByUserId,
+                StockMovementType.SALE,
+                entry.getValue(),
+                before,
+                after,
+                "SALE",
+                saleId,
+                "Sale " + saleId,
+                null,
+                null
+            ));
+        }
     }
 
     private void validateAdjustment(StockAdjustmentRequest request) {

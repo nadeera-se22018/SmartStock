@@ -18,6 +18,7 @@ import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.purchasing.port.InventoryReceivingResult;
 import com.smartstock.backend.purchasing.port.PurchaseReceiptLine;
+import com.smartstock.backend.sales.port.SaleStockLine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -221,6 +222,61 @@ class InventoryServiceTest {
         InOrder locks = inOrder(productRepository);
         locks.verify(productRepository).findByIdForUpdate(3L);
         locks.verify(productRepository).findByIdForUpdate(7L);
+    }
+
+    @Test
+    void saleDeductionAggregatesLinesAndWritesSaleMovementsInProductOrder() {
+        Product product3 = product(3L);
+        Product product7 = product(7L);
+        InventoryBalance balance3 = new InventoryBalance(product3);
+        InventoryBalance balance7 = new InventoryBalance(product7);
+        ReflectionTestUtils.setField(balance3, "quantityOnHand", new BigDecimal("8.0000"));
+        ReflectionTestUtils.setField(balance7, "quantityOnHand", new BigDecimal("10.0000"));
+        when(productRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(product3));
+        when(productRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(product7));
+        when(inventoryBalanceRepository.findByProductIdForUpdate(3L)).thenReturn(Optional.of(balance3));
+        when(inventoryBalanceRepository.findByProductIdForUpdate(7L)).thenReturn(Optional.of(balance7));
+
+        service.deductForSale(99L, 41L, List.of(
+            new SaleStockLine(7L, new BigDecimal("2.0000")),
+            new SaleStockLine(3L, new BigDecimal("1.0000")),
+            new SaleStockLine(7L, new BigDecimal("3.0000"))
+        ));
+
+        assertEquals(new BigDecimal("7.0000"), balance3.getQuantityOnHand());
+        assertEquals(new BigDecimal("5.0000"), balance7.getQuantityOnHand());
+        ArgumentCaptor<StockMovement> movements = ArgumentCaptor.forClass(StockMovement.class);
+        verify(stockMovementRepository, times(2)).save(movements.capture());
+        assertEquals(List.of(3L, 7L), movements.getAllValues().stream()
+            .map(movement -> movement.getProduct().getId()).toList());
+        assertEquals(StockMovementType.SALE, movements.getAllValues().getFirst().getMovementType());
+        assertEquals(new BigDecimal("5.0000"), movements.getAllValues().getLast().getQuantity());
+        assertEquals(new BigDecimal("10.0000"), movements.getAllValues().getLast().getQuantityBefore());
+        assertEquals(new BigDecimal("5.0000"), movements.getAllValues().getLast().getQuantityAfter());
+        assertEquals("SALE", movements.getAllValues().getLast().getReferenceType());
+        assertEquals(99L, movements.getAllValues().getLast().getReferenceId());
+
+        InOrder locks = inOrder(productRepository);
+        locks.verify(productRepository).findByIdForUpdate(3L);
+        locks.verify(productRepository).findByIdForUpdate(7L);
+    }
+
+    @Test
+    void saleDeductionCannotConsumeReservedStock() {
+        Product product = product();
+        InventoryBalance balance = new InventoryBalance(product);
+        ReflectionTestUtils.setField(balance, "quantityOnHand", new BigDecimal("2.0000"));
+        ReflectionTestUtils.setField(balance, "quantityReserved", new BigDecimal("0.5000"));
+        when(productRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(product));
+        when(inventoryBalanceRepository.findByProductIdForUpdate(7L)).thenReturn(Optional.of(balance));
+
+        assertThrows(BusinessRuleException.class, () -> service.deductForSale(
+            99L, 41L, List.of(new SaleStockLine(7L, new BigDecimal("1.6000")))
+        ));
+
+        assertEquals(new BigDecimal("2.0000"), balance.getQuantityOnHand());
+        verify(inventoryBalanceRepository, never()).save(any(InventoryBalance.class));
+        verify(stockMovementRepository, never()).save(any(StockMovement.class));
     }
 
     @Test

@@ -337,59 +337,101 @@ CREATE TABLE IF NOT EXISTS sales (
     customer_id BIGINT NULL,
     cashier_id BIGINT NOT NULL,
     invoice_number VARCHAR(50) NOT NULL UNIQUE,
+    idempotency_key VARCHAR(128) NULL,
+    request_hash CHAR(64) NULL,
     status ENUM('COMPLETED', 'PARTIALLY_RETURNED', 'RETURNED', 'CANCELLED')
         NOT NULL DEFAULT 'COMPLETED',
+    payment_status ENUM('UNPAID', 'PARTIALLY_PAID', 'PAID') NOT NULL DEFAULT 'UNPAID',
     sale_date TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     subtotal DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     discount_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     tax_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     total_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    amount_paid DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    currency_code CHAR(3) NOT NULL DEFAULT 'USD',
+    business_name_snapshot VARCHAR(180) NOT NULL DEFAULT '',
+    business_address_snapshot VARCHAR(500),
+    business_phone_snapshot VARCHAR(50),
+    business_email_snapshot VARCHAR(180),
+    customer_name_snapshot VARCHAR(180),
+    customer_email_snapshot VARCHAR(255),
+    customer_address_snapshot VARCHAR(500),
     notes TEXT,
+    version BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     CONSTRAINT fk_sales_customer
         FOREIGN KEY (customer_id) REFERENCES customers (id),
     CONSTRAINT fk_sales_cashier
         FOREIGN KEY (cashier_id) REFERENCES users (id),
     CONSTRAINT chk_sales_amounts CHECK (
         subtotal >= 0 AND discount_amount >= 0
-        AND tax_amount >= 0 AND total_amount >= 0
+        AND tax_amount >= 0 AND total_amount >= 0 AND amount_paid >= 0 AND amount_paid <= total_amount
+    ),
+    CONSTRAINT chk_sales_idempotency CHECK (
+        (idempotency_key IS NULL AND request_hash IS NULL)
+        OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL)
     ),
     INDEX idx_sales_sale_date (sale_date),
-    INDEX idx_sales_status (status)
+    INDEX idx_sales_status (status),
+    INDEX idx_sales_customer_date (customer_id, sale_date),
+    INDEX idx_sales_cashier_date (cashier_id, sale_date),
+    INDEX idx_sales_status_date (status, sale_date),
+    UNIQUE KEY uk_sales_idempotency_key (idempotency_key)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS sale_items (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
     sale_id BIGINT NOT NULL,
     product_id BIGINT NOT NULL,
+    product_sku_snapshot VARCHAR(80) NOT NULL DEFAULT '',
+    product_name_snapshot VARCHAR(180) NOT NULL DEFAULT '',
     quantity DECIMAL(19, 4) NOT NULL,
     unit_price DECIMAL(19, 4) NOT NULL,
     cost_price DECIMAL(19, 4) NOT NULL,
+    discount_rate DECIMAL(7, 4) NOT NULL DEFAULT 0.0000,
+    tax_rate DECIMAL(7, 4) NOT NULL DEFAULT 0.0000,
+    line_subtotal DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     discount_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     tax_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     line_total DECIMAL(19, 4) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_sale_items_sale
         FOREIGN KEY (sale_id) REFERENCES sales (id),
     CONSTRAINT fk_sale_items_product
         FOREIGN KEY (product_id) REFERENCES products (id),
     CONSTRAINT chk_sale_items_values CHECK (
         quantity > 0 AND unit_price >= 0 AND cost_price >= 0
-        AND discount_amount >= 0 AND tax_amount >= 0 AND line_total >= 0
+        AND discount_rate BETWEEN 0 AND 100 AND tax_rate BETWEEN 0 AND 100
+        AND line_subtotal >= 0 AND discount_amount >= 0 AND tax_amount >= 0 AND line_total >= 0
     ),
+    UNIQUE KEY uk_sale_items_sale_product (sale_id, product_id),
     INDEX idx_sale_items_product (product_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS payments (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
     sale_id BIGINT NOT NULL,
+    recorded_by BIGINT NOT NULL,
     payment_method ENUM('CASH', 'CARD', 'BANK_TRANSFER', 'OTHER')
         NOT NULL DEFAULT 'CASH',
     amount DECIMAL(19, 4) NOT NULL,
     paid_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     reference_number VARCHAR(100),
+    idempotency_key VARCHAR(128) NULL,
+    request_hash CHAR(64) NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_payments_sale
         FOREIGN KEY (sale_id) REFERENCES sales (id),
+    CONSTRAINT fk_payments_recorded_by
+        FOREIGN KEY (recorded_by) REFERENCES users (id),
     CONSTRAINT chk_payments_amount CHECK (amount > 0),
-    INDEX idx_payments_sale (sale_id)
+    CONSTRAINT chk_payments_idempotency CHECK (
+        (idempotency_key IS NULL AND request_hash IS NULL)
+        OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL)
+    ),
+    INDEX idx_payments_sale (sale_id),
+    UNIQUE KEY uk_payments_idempotency_key (idempotency_key)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS sales_returns (
@@ -575,3 +617,101 @@ ON DUPLICATE KEY UPDATE description = VALUES(description);
 INSERT INTO business_settings (business_name)
 SELECT 'SmartStock Business'
 WHERE NOT EXISTS (SELECT 1 FROM business_settings);
+
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS request_hash CHAR(64) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_status ENUM('UNPAID', 'PARTIALLY_PAID', 'PAID') NOT NULL DEFAULT 'UNPAID';
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS amount_paid DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS currency_code CHAR(3) NOT NULL DEFAULT 'USD';
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS business_name_snapshot VARCHAR(180) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS business_address_snapshot VARCHAR(500) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS business_phone_snapshot VARCHAR(50) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS business_email_snapshot VARCHAR(180) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_name_snapshot VARCHAR(180) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_email_snapshot VARCHAR(255) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_address_snapshot VARCHAR(500) NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+ALTER TABLE sales ADD UNIQUE INDEX IF NOT EXISTS uk_sales_idempotency_key (idempotency_key);
+ALTER TABLE sales ADD INDEX IF NOT EXISTS idx_sales_customer_date (customer_id, sale_date);
+ALTER TABLE sales ADD INDEX IF NOT EXISTS idx_sales_cashier_date (cashier_id, sale_date);
+ALTER TABLE sales ADD INDEX IF NOT EXISTS idx_sales_status_date (status, sale_date);
+
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_sku_snapshot VARCHAR(80) NULL;
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_name_snapshot VARCHAR(180) NULL;
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS discount_rate DECIMAL(7, 4) NULL;
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS tax_rate DECIMAL(7, 4) NULL;
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS line_subtotal DECIMAL(19, 4) NULL;
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE sale_items ADD UNIQUE INDEX IF NOT EXISTS uk_sale_items_sale_product (sale_id, product_id);
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS recorded_by BIGINT NULL;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128) NULL;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS request_hash CHAR(64) NULL;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE payments ADD UNIQUE INDEX IF NOT EXISTS uk_payments_idempotency_key (idempotency_key);
+
+UPDATE sales s
+JOIN (
+    SELECT sale_id, SUM(amount) AS paid_amount
+    FROM payments
+    GROUP BY sale_id
+) totals ON totals.sale_id = s.id
+SET s.amount_paid = totals.paid_amount,
+    s.payment_status = CASE
+        WHEN totals.paid_amount = 0 THEN 'UNPAID'
+        WHEN totals.paid_amount >= s.total_amount THEN 'PAID'
+        ELSE 'PARTIALLY_PAID'
+    END;
+
+SET @sales_idempotency_check_sql = IF(
+    EXISTS(SELECT 1 FROM information_schema.check_constraints
+        WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_sales_idempotency'),
+    'SELECT 1',
+    'ALTER TABLE sales ADD CONSTRAINT chk_sales_idempotency CHECK ((idempotency_key IS NULL AND request_hash IS NULL) OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL))'
+);
+PREPARE sales_idempotency_check_stmt FROM @sales_idempotency_check_sql;
+EXECUTE sales_idempotency_check_stmt;
+DEALLOCATE PREPARE sales_idempotency_check_stmt;
+
+SET @sales_paid_check_sql = IF(
+    EXISTS(SELECT 1 FROM information_schema.check_constraints
+        WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_sales_paid_range'),
+    'SELECT 1',
+    'ALTER TABLE sales ADD CONSTRAINT chk_sales_paid_range CHECK (amount_paid >= 0 AND amount_paid <= total_amount)'
+);
+PREPARE sales_paid_check_stmt FROM @sales_paid_check_sql;
+EXECUTE sales_paid_check_stmt;
+DEALLOCATE PREPARE sales_paid_check_stmt;
+
+SET @sale_item_rates_check_sql = IF(
+    EXISTS(SELECT 1 FROM information_schema.check_constraints
+        WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_sale_items_rates'),
+    'SELECT 1',
+    'ALTER TABLE sale_items ADD CONSTRAINT chk_sale_items_rates CHECK ((discount_rate IS NULL OR discount_rate BETWEEN 0 AND 100) AND (tax_rate IS NULL OR tax_rate BETWEEN 0 AND 100))'
+);
+PREPARE sale_item_rates_check_stmt FROM @sale_item_rates_check_sql;
+EXECUTE sale_item_rates_check_stmt;
+DEALLOCATE PREPARE sale_item_rates_check_stmt;
+
+SET @payments_idempotency_check_sql = IF(
+    EXISTS(SELECT 1 FROM information_schema.check_constraints
+        WHERE constraint_schema = DATABASE() AND constraint_name = 'chk_payments_idempotency'),
+    'SELECT 1',
+    'ALTER TABLE payments ADD CONSTRAINT chk_payments_idempotency CHECK ((idempotency_key IS NULL AND request_hash IS NULL) OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL))'
+);
+PREPARE payments_idempotency_check_stmt FROM @payments_idempotency_check_sql;
+EXECUTE payments_idempotency_check_stmt;
+DEALLOCATE PREPARE payments_idempotency_check_stmt;
+
+SET @payments_actor_fk_sql = IF(
+    EXISTS(SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE() AND table_name = 'payments'
+            AND constraint_name = 'fk_payments_recorded_by' AND constraint_type = 'FOREIGN KEY'),
+    'SELECT 1',
+    'ALTER TABLE payments ADD CONSTRAINT fk_payments_recorded_by FOREIGN KEY (recorded_by) REFERENCES users (id)'
+);
+PREPARE payments_actor_fk_stmt FROM @payments_actor_fk_sql;
+EXECUTE payments_actor_fk_stmt;
+DEALLOCATE PREPARE payments_actor_fk_stmt;
