@@ -280,6 +280,21 @@ class InventoryServiceTest {
     }
 
     @Test
+    void saleDeductionRejectsProductWithoutInventoryBalance() {
+        when(productRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(product()));
+        when(inventoryBalanceRepository.findByProductIdForUpdate(7L)).thenReturn(Optional.empty());
+
+        BusinessRuleException exception = assertThrows(BusinessRuleException.class,
+            () -> service.deductForSale(
+                99L, 41L, List.of(new SaleStockLine(7L, new BigDecimal("1.0000")))
+            ));
+
+        assertEquals("INVENTORY_STOCK_INSUFFICIENT", exception.getCode());
+        verify(inventoryBalanceRepository, never()).save(any(InventoryBalance.class));
+        verify(stockMovementRepository, never()).save(any(StockMovement.class));
+    }
+
+    @Test
     void idempotencyReplayReturnsOriginalMovementWithoutMutatingAgain() {
         Product product = product();
         InventoryBalance balance = new InventoryBalance(product);

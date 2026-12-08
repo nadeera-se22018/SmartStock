@@ -89,6 +89,39 @@ class SaleServiceImplTest {
         verify(commandWorker, never()).recordPayment(44L, request, KEY, hash);
     }
 
+    @Test
+    void paymentRetryWithSameKeyAndDifferentPayloadReturnsConflict() {
+        PaymentCreateRequest originalRequest =
+            new PaymentCreateRequest(PaymentMethod.CASH, new BigDecimal("2.0000"), "till-1");
+        PaymentCreateRequest differentRequest =
+            new PaymentCreateRequest(PaymentMethod.CASH, new BigDecimal("3.0000"), "till-1");
+        String originalHash = hasher.hashPayment(44L, originalRequest);
+        Payment existing = new Payment(
+            actor(), PaymentMethod.CASH, new BigDecimal("2.0000"), "till-1", KEY, originalHash
+        );
+        when(paymentRepository.findDetailedByIdempotencyKey(KEY)).thenReturn(Optional.of(existing));
+
+        assertThrows(DuplicateResourceException.class,
+            () -> service.recordPayment(44L, differentRequest, KEY));
+
+        verify(commandWorker, never()).recordPayment(
+            44L, differentRequest, KEY, hasher.hashPayment(44L, differentRequest)
+        );
+    }
+
+    @Test
+    void retrievesInvoiceFromPersistedSaleSnapshots() {
+        Sale existing = sale("INV-000042", "sale-hash");
+        when(saleRepository.findDetailedById(44L)).thenReturn(Optional.of(existing));
+
+        var invoice = service.getInvoice(44L);
+
+        assertEquals("INV-000042", invoice.invoiceNumber());
+        assertEquals("USD", invoice.currencyCode());
+        assertEquals(BigDecimal.ONE.setScale(4), invoice.totalAmount());
+        verify(saleRepository).findDetailedById(44L);
+    }
+
     private SaleCreateRequest request(String quantity) {
         return new SaleCreateRequest(null, List.of(new SaleItemRequest(
             7L, new BigDecimal(quantity), BigDecimal.ZERO.setScale(4)
