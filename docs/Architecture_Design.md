@@ -3224,3 +3224,404 @@ Use real MySQL transactions/locking to verify:
 - [ ] Invoice snapshots and PDF rendering strategy are accepted; returns/refunds create separate EPIC-08 records rather than rewriting the invoice.
 - [ ] `CustomerSalesHistoryReader` is implemented by sales and verified through the customer API.
 - [ ] MySQL concurrency, idempotency, payment, invoice, authorization, and cross-feature transaction tests are included before EPIC-07 is considered complete.
+
+# 21. Phase 5 Architecture — EPIC-08 Returns and Refunds
+
+## 21.1 Scope and Boundaries
+
+EPIC-08 adds return and refund commands to the sales domain. It extends the existing `sales_returns` and `sales_return_items` tables in `schema.sql`; it does not create a second sales or inventory ledger. Add a dedicated append-only refund table because one return may be refunded in multiple payouts.
+
+The design preserves these boundaries:
+
+- Sales owns return documents, returned quantities, return-value snapshots, refund records, and sale status transitions.
+- Inventory owns balances and stock movements. Sales restores stock only through a new `SalesReturnInventoryPort` implemented by the inventory module.
+- The original sale, sale items, invoice number, invoice snapshots, and original payment rows are never edited or deleted to represent a return.
+- A return and any required `SALE_RETURN` movements commit or roll back together. A refund record is a separate command and transaction because the return may first reduce an unpaid balance before any money is payable back.
+- `returned` describes how much of the sale's goods/value has been credited. `refunded` describes money actually paid back. These values are not interchangeable.
+
+Use the existing four-decimal `DECIMAL(19,4)` quantity and money scale and `HALF_UP` rounding from EPIC-07. Reject quantities and amounts with more than four fractional digits; do not silently round request values.
+
+## 21.2 Package Structure
+
+Keep the feature under `sales`; returns and refunds are sales documents, not a new top-level business domain. Add:
+
+```text
+sales/
+├── return/
+│   ├── controller/
+│   │   └── SalesReturnController.java
+│   ├── dto/
+│   │   ├── SalesReturnCreateRequest.java
+│   │   ├── SalesReturnItemRequest.java
+│   │   ├── SalesReturnResponse.java
+│   │   ├── SalesReturnItemResponse.java
+│   │   ├── RefundCreateRequest.java
+│   │   └── RefundResponse.java
+│   ├── entity/
+│   │   ├── SalesReturn.java
+│   │   ├── SalesReturnItem.java
+│   │   ├── Refund.java
+│   │   └── ReturnDisposition.java
+│   ├── mapper/
+│   │   └── SalesReturnMapper.java
+│   ├── repository/
+│   │   ├── SalesReturnRepository.java
+│   │   ├── SalesReturnItemRepository.java
+│   │   └── RefundRepository.java
+│   └── service/
+│       ├── SalesReturnService.java
+│       ├── SalesReturnServiceImpl.java
+│       ├── SalesReturnCommandWorker.java
+│       └── SalesReturnRequestHasher.java
+├── port/
+│   ├── SalesReturnInventoryPort.java
+│   └── SaleReturnStockLine.java
+└── existing Sale, Payment, and sale service classes
+
+inventory/
+└── adapter/
+    └── SalesReturnInventoryAdapter.java
+```
+
+Reuse the existing `PaymentMethod`, `Sale`, `SaleItem`, `SaleRepository`, `PageResponse<T>`, exception types, and shared `ErrorResponse`. Controllers accept and return DTOs only. Services own transaction boundaries and business rules; mappers do not query or calculate.
+
+## 21.3 Entities and Schema Evolution
+
+The current MySQL schema already defines `sales_returns` and `sales_return_items`, and `SaleStatus` already contains `PARTIALLY_RETURNED` and `RETURNED`. Evolve these definitions in place using the existing idempotent `schema.sql` initialization convention. Do not introduce Flyway for this epic.
+
+### Sale aggregate additions
+
+Add these server-maintained columns to `sales` and map them on `Sale`:
+
+| Column | Type | Rule |
+|---|---|---|
+| `amount_returned` | `DECIMAL(19,4) NOT NULL DEFAULT 0.0000` | Sum of completed return-value credits; cannot exceed `total_amount`. |
+| `amount_refunded` | `DECIMAL(19,4) NOT NULL DEFAULT 0.0000` | Sum of completed refund payouts; cannot exceed `amount_paid` or `amount_returned`. |
+
+Update `Sale` through controlled methods such as `recordReturn(...)` and `recordRefund(...)`. Keep the original `total_amount`, `amount_paid`, invoice snapshots, and `Payment` rows unchanged. Update the existing payment command so new payments cannot collect value already credited by returns; the amount due is defined in section 21.4.
+
+### `SalesReturn` / `sales_returns`
+
+Retain the existing table and fields, with the following target contract:
+
+| Column | Type | Rule |
+|---|---|---|
+| `id` | `BIGINT` identity | Primary key. |
+| `sale_id` | `BIGINT NOT NULL` | FK to `sales.id`; returns belong to one sale. |
+| `processed_by` | `BIGINT NOT NULL` | FK to `users.id`; authenticated actor, never request input. |
+| `return_number` | `VARCHAR(50) NOT NULL UNIQUE` | Generated by the server as `RET-` plus a UUID; no shared counter lock. |
+| `status` | Existing enum `COMPLETED`, `CANCELLED` | New records are `COMPLETED`; no cancel/edit endpoint is exposed. Ignore legacy `CANCELLED` rows in all aggregates. |
+| `reason` | `VARCHAR(255) NOT NULL` | Required, trimmed, non-blank. |
+| `return_value_amount` | `DECIMAL(19,4) NOT NULL DEFAULT 0.0000` | Sum of item credits calculated from the original sale snapshots; not necessarily money refunded. |
+| `idempotency_key` | `VARCHAR(128) NULL UNIQUE` | Required by the API for new returns; nullable only for legacy rows. |
+| `request_hash` | `CHAR(64) NULL` | SHA-256 of the canonical return request; present iff the key is present. |
+| `returned_at` | `TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP` | Server time. |
+| `version` | `BIGINT NOT NULL DEFAULT 0` | `@Version` protection in addition to row locking. |
+| `created_at` | `TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP` | Database-managed. |
+
+Rename the current header `refund_amount` column to `return_value_amount` with an `information_schema`-guarded `ALTER TABLE ... RENAME COLUMN` for existing installations. The current schema has no return service writing this column; if deployed data exists, audit and reconcile it before the rename rather than assuming it represents either a return credit or a cash payout.
+
+### `SalesReturnItem` / `sales_return_items`
+
+Retain the existing table and `quantity` field. Target fields and constraints:
+
+| Column | Type | Rule |
+|---|---|---|
+| `id` | `BIGINT` identity | Primary key. |
+| `sales_return_id` | `BIGINT NOT NULL` | FK to `sales_returns.id`. |
+| `sale_item_id` | `BIGINT NOT NULL` | FK to the original immutable `sale_items.id`. |
+| `product_id` | `BIGINT NOT NULL` | FK to `products.id`; must match the referenced sale item's product. |
+| `quantity` | `DECIMAL(19,4) NOT NULL` | Positive returned quantity, capped against cumulative prior returns by the service under the sale lock. |
+| `disposition` | `ENUM('RESTOCK','DO_NOT_RESTOCK') NOT NULL` | Explicit per-line decision. Only `RESTOCK` creates inventory movement. |
+| `return_value_amount` | `DECIMAL(19,4) NOT NULL` | Immutable allocated value from the original sale item's `line_total`. |
+| `created_at` | `TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP` | Database-managed. |
+
+Rename the current item `refund_amount` column to `return_value_amount` with the same guarded migration. Add `UNIQUE(sales_return_id, sale_item_id)`, FKs, and checks for `quantity > 0` and `return_value_amount >= 0`. The service must verify `product_id` matches `sale_item_id`; use a composite FK only if the schema first adds a matching unique key to `sale_items` without disrupting its current `(sale_id, product_id)` constraint.
+
+### `Refund` / `sales_return_refunds`
+
+Create a separate append-only table so partial payouts and their methods remain auditable:
+
+| Column | Type | Rule |
+|---|---|---|
+| `id` | `BIGINT` identity | Primary key. |
+| `sales_return_id` | `BIGINT NOT NULL` | FK to the return being paid back. |
+| `processed_by` | `BIGINT NOT NULL` | FK to `users.id`; authenticated actor. |
+| `refund_number` | `VARCHAR(50) NOT NULL UNIQUE` | Server-generated `RF-` plus UUID. |
+| `payment_method` | Existing payment enum | `CASH`, `CARD`, `BANK_TRANSFER`, or `OTHER`; no card credentials are stored. |
+| `amount` | `DECIMAL(19,4) NOT NULL` | Positive, no greater than the currently refundable amount. |
+| `reference_number` | `VARCHAR(100) NULL` | Optional external cash-desk or provider reference. |
+| `idempotency_key` | `VARCHAR(128) NOT NULL UNIQUE` | Required for every refund command. |
+| `request_hash` | `CHAR(64) NOT NULL` | Hash of return ID, method, amount, and normalized reference. |
+| `refunded_at` | `TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP` | Server time; request cannot backdate a payout. |
+| `created_at` | `TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP` | Database-managed. |
+
+Add `CHECK(amount > 0)`, the idempotency key/hash consistency check, `INDEX(sales_return_id, refunded_at, id)`, and FKs to `sales_returns` and `users`. There are no update/delete operations for return items or refunds.
+
+Use `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and unique/index creation supported by the current MySQL 8 schema conventions. Add checks with the existing `information_schema`-guarded prepared-DDL pattern. Backfill `sales.amount_returned` from completed return headers after reconciling any pre-existing values; initialize `amount_refunded` from refund records only if that table already exists, otherwise zero. Do not fabricate historical refund rows. Preserve nullable idempotency keys on legacy returns.
+
+## 21.4 Return Quantity, Value, and Refund Rules
+
+### Returned quantities and sale status
+
+- A return may reference only a non-cancelled sale in `COMPLETED` or `PARTIALLY_RETURNED` state. A `RETURNED` sale is terminal; a `CANCELLED` sale cannot be returned.
+- Each request line identifies a `saleItemId`, not a product or current catalog price. Reject duplicate sale-item IDs in one request.
+- For each sale item, `remainingQuantity = soldQuantity - SUM(quantity)` across its completed returns. Require `0 < requestedQuantity <= remainingQuantity`.
+- `COMPLETED → PARTIALLY_RETURNED` when some, but not all, sold quantities have been returned. `COMPLETED → RETURNED` when every original sale item is fully returned. `PARTIALLY_RETURNED` remains so after a partial return and becomes `RETURNED` only when all sale-item quantities are exhausted. Return status is based on quantities, including `DO_NOT_RESTOCK` lines, and never on refund completion.
+- Reject a return that would exceed the original sale total or any line's remaining quantity. Return records and items are immutable after commit; corrections use a separately authorized compensating business process, not edits or deletion.
+
+### Return-value calculation
+
+Use the persisted `SaleItem.lineTotal`, which already contains the original unit price, discount, tax, and EPIC-07 rounding. Never read current product prices or recalculate current tax. For a non-final partial return line:
+
+```text
+lineReturnValue = HALF_UP_4(lineTotal × requestedQuantity ÷ soldQuantity)
+```
+
+When a request returns the full remaining quantity for that sale item, assign the remainder instead:
+
+```text
+lineReturnValue = original lineTotal - sum(previous completed return-value amounts for sale item)
+```
+
+This final-line rule prevents rounding drift from making cumulative return value exceed the persisted sale-line total. Sum line return values to `sales_returns.return_value_amount` and atomically add that amount to `sales.amount_returned`.
+
+`RESTOCK` means the returned goods are sellable and should increase on-hand stock. `DO_NOT_RESTOCK` means damaged, expired, or otherwise unsellable goods; retain the return and credit but do not change inventory. Require the disposition explicitly for every line; it does not change quantity limits or return value.
+
+### Refund and outstanding payment calculations
+
+Return credit first offsets any unpaid sale balance. A refund payout is allowed only after the customer's net collected amount exceeds the sale's net value:
+
+```text
+netSaleValue = totalAmount - amountReturned
+netCollected = amountPaid - amountRefunded
+amountDue = max(0, netSaleValue - netCollected)
+```
+
+For a refund attached to one return, also calculate:
+
+```text
+returnCreditRemaining = return.returnValueAmount - sum(refunds already attached to this return)
+refundLimit = min(refundableNow, max(0, returnCreditRemaining))
+```
+
+Require `0 < refund.amount <= refundLimit`. This prevents refunding money never collected and prevents refunding more than either the sale-wide overpayment or this return's unrefunded credit. A return may therefore have a positive return value and zero immediate refund when the sale was unpaid or partially paid. Later payments must use the same `amountDue` formula; they cannot collect against returned goods. Keep original `Payment` rows and invoice totals unchanged. Expose return credit and paid-back totals separately; do not label return value as a refund.
+
+## 21.5 Transaction, Locking, and Inventory Boundary
+
+Return creation is one database transaction:
+
+```text
+SalesReturnServiceImpl.createReturn
+  -> validate idempotency key and request shape
+  -> SalesReturnCommandWorker.createReturn @Transactional
+       1. lock Sale using existing SaleRepository.findLockedById
+       2. load immutable sale items and completed return aggregates
+       3. validate remaining quantities and compute snapshot return values
+       4. insert SalesReturn and SalesReturnItem rows
+       5. update Sale.amountReturned and Sale.status
+       6. call SalesReturnInventoryPort once with RESTOCK lines only
+       7. append audit event in the same transaction
+       8. commit all writes together
+```
+
+The sale row is the serialization point shared with EPIC-07 payment commands and other returns. Every operation that changes return totals, refund totals, payment totals, or sale status must acquire this lock before calculating its limits. Sale items are immutable after sale creation, so the locked sale plus database-side return aggregates protect quantity checks. Inventory calls then lock product rows in ascending product ID order and balance rows in ascending product ID order, preserving EPIC-05's global lock order. No inventory lock is held while acquiring the sale lock in another code path.
+
+Add the sales-owned port:
+
+```java
+public interface SalesReturnInventoryPort {
+    void restoreForReturn(
+        Long saleId,
+        Long salesReturnId,
+        Long performedByUserId,
+        List<SaleReturnStockLine> lines
+    );
+}
+
+public record SaleReturnStockLine(Long productId, BigDecimal quantity) {}
+```
+
+The inventory adapter delegates to the inventory application service and uses `@Transactional(propagation = Propagation.MANDATORY)`. It validates positive four-decimal quantities, aggregates by product, sorts IDs ascending, locks products then balances, increases on-hand quantity, and writes one `SALE_RETURN` movement per product with positive quantity, `reference_type='SALES_RETURN'`, `reference_id=sales_return_id`, and the authenticated actor. A missing product is an error. An inactive product is allowed for restoration: this is a historical stock correction, not a new sale or purchase. `DO_NOT_RESTOCK` lines are omitted. Propagate every exception so return rows, sale status/totals, inventory balance, movement, and audit event roll back together.
+
+For `Refund` creation, lock the parent sale first, then load/validate the return belongs to that sale, compute `refundableNow`, insert the immutable refund, update `Sale.amountRefunded`, and append an audit event in the same transaction. Refund processing does not call inventory. EPIC-08 records a completed cash-desk/provider refund; external payment-provider calls are out of scope. A future provider integration must use an outbox or equivalent post-commit workflow rather than hold database locks across a network call.
+
+The existing EPIC-07 `SaleCommandWorker.recordPayment` must use `amountDue` above under its existing locked sale row. Return and refund commands must not call `SalesInventoryPort.deductForSale` or write `InventoryBalance`/`StockMovement` directly.
+
+## 21.6 Idempotency and Number Generation
+
+Both commands require an `Idempotency-Key` header of 36–128 characters; UUID is recommended. Keys are unique within their respective tables, so the same text may be used independently for a return and a refund. Store a SHA-256 request hash:
+
+- Return hash: sale ID, normalized reason, and sale-item IDs sorted ascending with canonical quantities and dispositions.
+- Refund hash: return ID, payment method, canonical amount, and normalized reference number.
+
+An identical retry returns the original persisted response with `200 OK` and creates no second return, refund, inventory movement, aggregate update, or audit event. Reuse with a different hash returns `409 IDEMPOTENCY_KEY_REUSED`. The unique index is authoritative. Follow EPIC-07's outer replay facade plus transactional command worker: after a unique-key race, allow the losing transaction to roll back, then load and compare the committed record in a fresh read-only transaction. Do not query for a replay inside a transaction marked rollback-only.
+
+Generate `return_number` and `refund_number` as `RET-{UUID}` and `RF-{UUID}`. Their unique constraints are the final collision guard. Do not use the invoice counter; returns and refunds must not consume invoice numbers.
+
+## 21.7 Repositories and Service Contracts
+
+### Repositories
+
+```java
+public interface SalesReturnRepository extends JpaRepository<SalesReturn, Long> {
+    Optional<SalesReturn> findByIdempotencyKey(String key);
+    Optional<SalesReturn> findDetailedByIdempotencyKey(String key);
+    Optional<SalesReturn> findByIdAndSaleId(Long id, Long saleId);
+    Page<SalesReturnProjection> findCompletedBySaleId(Long saleId, Pageable pageable);
+}
+
+public interface SalesReturnItemRepository extends Repository<SalesReturnItem, Long> {
+    <S extends SalesReturnItem> S save(S item);
+    List<ReturnedQuantityProjection> sumCompletedQuantitiesBySaleItemIds(List<Long> saleItemIds);
+    @Query("select coalesce(sum(i.returnValueAmount), 0) from SalesReturnItem i "
+        + "where i.saleItem.id = :saleItemId and i.salesReturn.status = 'COMPLETED'")
+    BigDecimal sumReturnValueBySaleItemId(@Param("saleItemId") Long saleItemId);
+}
+
+public interface RefundRepository extends Repository<Refund, Long> {
+    <S extends Refund> S save(S refund);
+    Optional<Refund> findDetailedByIdempotencyKey(String key);
+    Page<RefundProjection> findBySalesReturnId(Long returnId, Pageable pageable);
+    @Query("select coalesce(sum(f.amount), 0) from Refund f where f.salesReturn.sale.id = :saleId")
+    BigDecimal sumAmountBySaleId(@Param("saleId") Long saleId);
+    @Query("select coalesce(sum(f.amount), 0) from Refund f where f.salesReturn.id = :returnId")
+    BigDecimal sumAmountBySalesReturnId(@Param("returnId") Long returnId);
+}
+```
+
+Import Spring Data's `@Query` and `@Param` for the aggregate methods above. Implement `findCompletedBySaleId` as an explicit query filtering `status='COMPLETED'`; return projections must not include legacy cancelled rows. Avoid loading all returns and summing in Java. Repository write surfaces must not expose destructive methods for return items or refunds. The existing `SaleRepository.findLockedById` is the lock source; add a detailed read query for sale items only if the existing entity graph does not safely load them.
+
+### Service
+
+```java
+public interface SalesReturnService {
+    SalesReturnCommandResult createReturn(Long saleId, SalesReturnCreateRequest request, String idempotencyKey);
+    SalesReturnResponse getReturn(Long saleId, Long returnId);
+    PageResponse<SalesReturnResponse> getReturns(Long saleId, int page, int size, String sort);
+    RefundCommandResult createRefund(Long saleId, Long returnId, RefundCreateRequest request, String idempotencyKey);
+    PageResponse<RefundResponse> getRefunds(Long saleId, Long returnId, int page, int size);
+}
+```
+
+Write methods use the replay-facade/transactional-worker pattern. Reads use `@Transactional(readOnly = true)`. Validate page `>= 0`, size `1..100`, and allowlisted sort fields; default returns to `returnedAt,desc` and refunds to `refundedAt,desc`, with ID descending as a stable tie-breaker.
+
+## 21.8 DTO Contracts
+
+Use immutable records and reject unknown/server-managed JSON fields.
+
+```java
+public record SalesReturnCreateRequest(
+    @NotBlank @Size(max = 255) String reason,
+    @NotEmpty @Size(max = 100) List<@Valid SalesReturnItemRequest> items
+) {}
+
+public record SalesReturnItemRequest(
+    @NotNull @Positive Long saleItemId,
+    @NotNull @DecimalMin(value = "0.0001") BigDecimal quantity,
+    @NotNull ReturnDisposition disposition
+) {}
+
+public record RefundCreateRequest(
+    @NotNull PaymentMethod paymentMethod,
+    @NotNull @DecimalMin(value = "0.0001") BigDecimal amount,
+    @Size(max = 100) String referenceNumber
+) {}
+```
+
+Validate four-decimal scale and `DECIMAL(19,4)` range in the service as well as Bean Validation. Do not accept product IDs, prices, return values, refund values, sale status, actor IDs, timestamps, numbers, or idempotency keys in JSON.
+
+`SalesReturnResponse` contains return ID/number, sale ID/invoice number, status, reason, processed-by user ID/display name, `returnValueAmount`, returned timestamp, immutable item responses, and associated refund totals if requested by the detail projection. Each item response contains sale-item ID, product ID and original product name/SKU snapshots, sold quantity, previously returned quantity, this return quantity, disposition, and this item's return value. `RefundResponse` contains refund ID/number, return ID/number, payment method, amount, reference number, processed-by display identity, and refunded timestamp. Never return JPA entities or credentials.
+
+## 21.9 REST API Contract
+
+Base path: `/api/sales/{saleId}/returns`.
+
+| Method and path | Behavior | Success |
+|---|---|---|
+| `POST /api/sales/{saleId}/returns` | Create return; requires `Idempotency-Key` | `201 SalesReturnResponse`, `Location: /api/sales/{saleId}/returns/{returnId}` |
+| Replayed identical return POST | Return original committed return | `200 SalesReturnResponse` |
+| `GET /api/sales/{saleId}/returns` | Paginated return history | `200 PageResponse<SalesReturnResponse>` |
+| `GET /api/sales/{saleId}/returns/{returnId}` | Read return and item snapshots | `200 SalesReturnResponse` |
+| `POST /api/sales/{saleId}/returns/{returnId}/refunds` | Record a payout; requires `Idempotency-Key` | `201 RefundResponse`, `Location: .../refunds/{refundId}` |
+| Replayed identical refund POST | Return original committed refund | `200 RefundResponse` |
+| `GET /api/sales/{saleId}/returns/{returnId}/refunds` | Paginated payout history | `200 PageResponse<RefundResponse>` |
+
+No `PUT`, `PATCH`, or `DELETE` is exposed for returns, return items, or refunds. Validate that the return belongs to the sale in the path. For a return request, the server derives response status from cumulative returned quantities. Reject malformed keys, invalid status/sale, bad pagination/sort, and invalid quantity/value with the shared `ErrorResponse`.
+
+Stable failure semantics:
+
+| Failure | Status/code |
+|---|---|
+| Invalid DTO, precision, key, page, or sort | `400 VALIDATION_FAILED` |
+| Missing sale, sale item, return, or product | `404 RESOURCE_NOT_FOUND` |
+| Return against cancelled or fully returned sale; quantity exceeds remaining; invalid disposition rule | `409` with stable `SALE_RETURN_NOT_ALLOWED` or `SALE_RETURN_QUANTITY_EXCEEDED` |
+| Refund exceeds currently refundable amount | `409 REFUND_EXCEEDS_REFUNDABLE_AMOUNT` |
+| Idempotency key reused with another payload | `409 IDEMPOTENCY_KEY_REUSED` |
+| Lock/version conflict | `409 CONCURRENT_MODIFICATION` |
+| Unauthenticated/unauthorized | `401 AUTHENTICATION_REQUIRED` / `403 ACCESS_DENIED` |
+| Inventory or audit persistence failure | Shared non-success error; the whole transaction rolls back |
+
+## 21.10 Authorization and Audit
+
+Apply method-level `@PreAuthorize` consistently on all return and refund endpoints:
+
+| Operation | Roles |
+|---|---|
+| Create/read/list returns | `ADMIN`, `MANAGER`, `SALES_STAFF` |
+| Record/read/list refunds | `ADMIN`, `MANAGER`, `SALES_STAFF` |
+| Inventory restoration | Internal call from the authorized sales transaction only; no public inventory endpoint |
+| Return/refund edit or deletion | Not exposed |
+
+The authenticated principal supplies `processed_by` and inventory `performed_by`; never accept an actor from the request. Inventory staff do not independently issue customer returns or refunds. The frontend is not an authorization boundary.
+
+The backlog requires return actions to be audited. Write `SALE_RETURN_CREATED` and `SALE_REFUND_RECORDED` events through the shared append-only audit writer in the same database transaction. The schema already has `audit_logs`; if the common Java writer is not yet available, add one small shared writer/repository against that table rather than a returns-specific audit table. Include actor, entity type/ID, return or refund number, sale ID, quantities/disposition or payout amount/method, and timestamp; do not log payment credentials or unnecessary customer contact data. An idempotent replay does not add another audit row.
+
+## 21.11 Testing Requirements
+
+### `SalesReturnServiceTest`
+
+- Create a valid partial return and calculate return value from persisted sale-item snapshots.
+- Full and final partial returns use the remainder rule and cumulative returned value never exceeds the sale line or sale total.
+- Return quantity is capped by original sold quantity minus completed prior returns, including concurrent/previous partial returns.
+- Duplicate sale-item lines, zero/negative/excess-scale quantity, invalid reason/disposition, missing item/sale, cancelled sale, and already-returned sale are rejected.
+- Status transitions cover `COMPLETED → PARTIALLY_RETURNED`, `COMPLETED → RETURNED`, `PARTIALLY_RETURNED → PARTIALLY_RETURNED`, and `PARTIALLY_RETURNED → RETURNED`; status is independent of refund and restock disposition.
+- `RESTOCK` calls the inventory port once with correct product quantities; `DO_NOT_RESTOCK` does not. The service never writes inventory repositories directly.
+- Refund limit is zero for unpaid/underpaid sales until return credit exceeds the unpaid balance; each payout is additionally capped by that return's remaining credit. Partial and full payouts update `amount_refunded` and reject excess or repeated refunds.
+- Payment due after returns uses `max(0, totalAmount - amountReturned - amountPaid + amountRefunded)`.
+- Actor is resolved from authentication; immutable return/refund rows cannot be edited or deleted through service operations.
+- Identical idempotency replay returns the original; changed-payload reuse conflicts; unique-index races are resolved after transaction rollback.
+- Audit events are persisted exactly once with the command and roll back on command failure.
+
+### `SalesReturnControllerTest`
+
+Use `@WebMvcTest` with method security. Verify `201`, replay `200`, `400`, `404`, `409`, `401`, and `403`; `Location` headers; DTO/error shape; required idempotency headers; validation and unknown-property rejection; paging/sort allowlists; and that no update/delete routes exist. Verify ADMIN, MANAGER, and SALES_STAFF access, and deny INVENTORY_STAFF and unauthenticated callers.
+
+### `SalesReturnRepositoryTest`
+
+Use MySQL-compatible integration tests to verify FKs, unique return/refund numbers and idempotency keys, unique return item per sale item, check constraints, nullable legacy keys, projections, pagination, status-filtered aggregates, and `@Version` behavior. Verify schema evolution preserves existing sales and return rows and does not fabricate refund history.
+
+### `SalesReturnInventoryTransactionTest`
+
+Use real MySQL transactions/locking to verify:
+
+- A successful return commits header/items, sale aggregates/status, inventory balance, `SALE_RETURN` movement, and audit event together.
+- `DO_NOT_RESTOCK` creates no movement; `RESTOCK` creates one movement per product with positive quantity, correct actor/reference/reason, and exact before/after equation.
+- Inactive products can receive historical returned stock; missing products fail.
+- An inventory constraint/adapter failure rolls back every return-side write and audit record.
+- Concurrent returns for the same sale cannot exceed sold quantity or double-credit value; sale locking serializes the commands.
+- Concurrent refund commands cannot exceed the refundable amount; concurrent payment and refund/return commands serialize through the same sale lock.
+- Idempotent retries and unique-key races never create duplicate stock movements, refund rows, or audit events.
+
+## 21.12 Definition of Ready for EPIC-08
+
+- [ ] Existing return tables are evolved in place; `refund_amount` is reconciled and renamed to the unambiguous `return_value_amount` meaning.
+- [ ] `RESTOCK` and `DO_NOT_RESTOCK` are the accepted per-line disposition values.
+- [ ] Partial return-value allocation uses persisted `line_total`, four-decimal `HALF_UP`, and the final-remainder rule.
+- [ ] Return credit offsets unpaid balance before any cash refund is allowed; refund limit and payment due use the formulas in section 21.4.
+- [ ] EPIC-07 payment recording uses the net amount-due formula and preserves the immutable original invoice/payment history.
+- [ ] Sale statuses derive only from returned quantities; `RETURNED` is terminal and does not depend on payout completion.
+- [ ] Returns and refunds require separate idempotency keys, hashes, unique indexes, and replay-after-rollback handling.
+- [ ] `SalesReturnInventoryPort` uses mandatory transaction propagation and EPIC-05 product-then-balance lock order; inactive historical products may be restocked.
+- [ ] Sales return/refund authorization and same-transaction audit writing are accepted.
+- [ ] MySQL schema-evolution, concurrency, idempotency, refund-limit, audit, and inventory rollback tests are included before EPIC-08 is considered complete.
