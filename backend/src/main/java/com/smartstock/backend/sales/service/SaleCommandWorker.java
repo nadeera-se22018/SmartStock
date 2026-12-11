@@ -175,7 +175,7 @@ public class SaleCommandWorker {
         if (sale.getStatus() == SaleStatus.CANCELLED) {
             throw new BusinessRuleException("SALE_NOT_PAYABLE", "Cancelled sales cannot receive payments.");
         }
-        BigDecimal due = sale.getTotalAmount().subtract(sale.getAmountPaid());
+        BigDecimal due = sale.getAmountDue();
         if (request.amount().compareTo(due) > 0) {
             throw new BusinessRuleException("PAYMENT_EXCEEDS_AMOUNT_DUE", "Payment cannot exceed the amount due.");
         }

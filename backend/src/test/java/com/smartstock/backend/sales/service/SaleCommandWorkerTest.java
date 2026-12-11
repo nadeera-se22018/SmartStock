@@ -163,6 +163,31 @@ class SaleCommandWorkerTest {
     }
 
     @Test
+    void returnCreditPreventsPaymentBeyondNetAmountDue() {
+        authenticate("MANAGER");
+        Sale sale = new Sale(
+            null, authenticatedActor(), "INV-000042", "sale-key", "sale-hash",
+            new BigDecimal("100.0000"), BigDecimal.ZERO.setScale(4), BigDecimal.ZERO.setScale(4),
+            new BigDecimal("100.0000"), "USD", "SmartStock", null, null, null,
+            null, null, null, null
+        );
+        ReflectionTestUtils.setField(sale, "id", 44L);
+        sale.recordAmountPaid(new BigDecimal("60.0000"));
+        sale.recordReturn(new BigDecimal("50.0000"), false);
+        when(saleRepository.findLockedById(44L)).thenReturn(Optional.of(sale));
+
+        assertThrows(BusinessRuleException.class, () -> worker.recordPayment(
+            44L,
+            new PaymentCreateRequest(PaymentMethod.CASH, new BigDecimal("0.0001"), null),
+            "payment-key",
+            "payment-hash"
+        ));
+
+        verify(paymentRepository, never()).save(any(Payment.class));
+        verify(saleRepository, never()).saveAndFlush(sale);
+    }
+
+    @Test
     void propagatesInventoryFailureBeforeCompletingSaleWrites() {
         authenticate("MANAGER");
         stubCatalogAndSettings();

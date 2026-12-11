@@ -79,6 +79,12 @@ public class Sale {
     @Column(name = "amount_paid", nullable = false, precision = 19, scale = 4)
     private BigDecimal amountPaid = BigDecimal.ZERO.setScale(4);
 
+    @Column(name = "amount_returned", nullable = false, precision = 19, scale = 4)
+    private BigDecimal amountReturned = BigDecimal.ZERO.setScale(4);
+
+    @Column(name = "amount_refunded", nullable = false, precision = 19, scale = 4)
+    private BigDecimal amountRefunded = BigDecimal.ZERO.setScale(4);
+
     @Column(name = "currency_code", nullable = false, length = 3)
     private String currencyCode;
 
@@ -166,13 +172,36 @@ public class Sale {
     public void recordAmountPaid(BigDecimal amount) {
         this.amountPaid = amount;
         this.updatedAt = Instant.now();
-        if (amount.compareTo(BigDecimal.ZERO) == 0) {
+        refreshPaymentStatus();
+    }
+
+    private void refreshPaymentStatus() {
+        BigDecimal netCollected = amountPaid.subtract(amountRefunded);
+        if (netCollected.compareTo(BigDecimal.ZERO) <= 0) {
             paymentStatus = PaymentStatus.UNPAID;
-        } else if (amount.compareTo(totalAmount) == 0) {
+        } else if (getAmountDue().compareTo(BigDecimal.ZERO) == 0) {
             paymentStatus = PaymentStatus.PAID;
         } else {
             paymentStatus = PaymentStatus.PARTIALLY_PAID;
         }
+    }
+
+    public void recordReturn(BigDecimal amount, boolean fullyReturned) {
+        amountReturned = amountReturned.add(amount);
+        status = fullyReturned ? SaleStatus.RETURNED : SaleStatus.PARTIALLY_RETURNED;
+        updatedAt = Instant.now();
+        refreshPaymentStatus();
+    }
+
+    public void recordRefund(BigDecimal amount) {
+        amountRefunded = amountRefunded.add(amount);
+        updatedAt = Instant.now();
+        refreshPaymentStatus();
+    }
+
+    public BigDecimal getAmountDue() {
+        BigDecimal due = totalAmount.subtract(amountReturned).subtract(amountPaid).add(amountRefunded);
+        return due.max(BigDecimal.ZERO.setScale(4));
     }
 
     public Long getId() { return id; }
@@ -189,6 +218,8 @@ public class Sale {
     public BigDecimal getTaxAmount() { return taxAmount; }
     public BigDecimal getTotalAmount() { return totalAmount; }
     public BigDecimal getAmountPaid() { return amountPaid; }
+    public BigDecimal getAmountReturned() { return amountReturned; }
+    public BigDecimal getAmountRefunded() { return amountRefunded; }
     public String getCurrencyCode() { return currencyCode; }
     public String getBusinessNameSnapshot() { return businessNameSnapshot; }
     public String getBusinessAddressSnapshot() { return businessAddressSnapshot; }

@@ -9,6 +9,7 @@ import com.smartstock.backend.inventory.dto.StockMovementSearchCriteria;
 import com.smartstock.backend.purchasing.port.InventoryReceivingResult;
 import com.smartstock.backend.purchasing.port.PurchaseReceiptLine;
 import com.smartstock.backend.sales.port.SaleStockLine;
+import com.smartstock.backend.sales.port.SaleReturnStockLine;
 
 import java.util.List;
 
@@ -31,4 +32,6 @@ public interface InventoryService {
     );
 
     void deductForSale(Long saleId, Long performedByUserId, List<SaleStockLine> lines);
+
+    void restoreForReturn(Long salesReturnId, Long performedByUserId, List<SaleReturnStockLine> lines);
 }

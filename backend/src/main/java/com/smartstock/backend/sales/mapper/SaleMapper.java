@@ -27,7 +27,7 @@ public class SaleMapper {
             sale.getCustomer() == null ? null : sale.getCustomer().getId(), sale.getCustomerNameSnapshot(),
             sale.getCashier().getId(), displayName(sale), sale.getCurrencyCode(), sale.getSubtotal(),
             sale.getDiscountAmount(), sale.getTaxAmount(), sale.getTotalAmount(), sale.getAmountPaid(),
-            sale.getTotalAmount().subtract(sale.getAmountPaid()), sale.getNotes(), items, payments,
+            sale.getAmountDue(), sale.getNotes(), items, payments,
             sale.getCreatedAt(), sale.getUpdatedAt()
         );
     }

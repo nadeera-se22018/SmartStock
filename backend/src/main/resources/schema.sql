@@ -348,6 +348,8 @@ CREATE TABLE IF NOT EXISTS sales (
     tax_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     total_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     amount_paid DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    amount_returned DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    amount_refunded DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
     currency_code CHAR(3) NOT NULL DEFAULT 'USD',
     business_name_snapshot VARCHAR(180) NOT NULL DEFAULT '',
     business_address_snapshot VARCHAR(500),
@@ -368,6 +370,11 @@ CREATE TABLE IF NOT EXISTS sales (
         subtotal >= 0 AND discount_amount >= 0
         AND tax_amount >= 0 AND total_amount >= 0 AND amount_paid >= 0 AND amount_paid <= total_amount
     ),
+    CONSTRAINT chk_sales_return_amounts CHECK (
+        amount_returned >= 0 AND amount_returned <= total_amount
+        AND amount_refunded >= 0 AND amount_refunded <= amount_paid
+        AND amount_refunded <= amount_returned
+    ),
     CONSTRAINT chk_sales_idempotency CHECK (
         (idempotency_key IS NULL AND request_hash IS NULL)
         OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL)
@@ -379,6 +386,23 @@ CREATE TABLE IF NOT EXISTS sales (
     INDEX idx_sales_status_date (status, sale_date),
     UNIQUE KEY uk_sales_idempotency_key (idempotency_key)
 ) ENGINE=InnoDB;
+
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS amount_returned DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS amount_refunded DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+
+SET @sales_return_amounts_ddl = IF(
+    EXISTS(
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE()
+            AND table_name = 'sales'
+            AND constraint_name = 'chk_sales_return_amounts'
+    ),
+    'SELECT 1',
+    'ALTER TABLE sales ADD CONSTRAINT chk_sales_return_amounts CHECK (amount_returned >= 0 AND amount_returned <= total_amount AND amount_refunded >= 0 AND amount_refunded <= amount_paid AND amount_refunded <= amount_returned)'
+);
+PREPARE sales_return_amounts_stmt FROM @sales_return_amounts_ddl;
+EXECUTE sales_return_amounts_stmt;
+DEALLOCATE PREPARE sales_return_amounts_stmt;
 
 CREATE TABLE IF NOT EXISTS sale_items (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
@@ -440,15 +464,103 @@ CREATE TABLE IF NOT EXISTS sales_returns (
     processed_by BIGINT NOT NULL,
     return_number VARCHAR(50) NOT NULL UNIQUE,
     status ENUM('COMPLETED', 'CANCELLED') NOT NULL DEFAULT 'COMPLETED',
-    reason VARCHAR(255),
-    refund_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    reason VARCHAR(255) NOT NULL,
+    return_value_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    idempotency_key VARCHAR(128) NULL,
+    request_hash CHAR(64) NULL,
+    version BIGINT NOT NULL DEFAULT 0,
     returned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_sales_returns_sale
         FOREIGN KEY (sale_id) REFERENCES sales (id),
     CONSTRAINT fk_sales_returns_processed_by
         FOREIGN KEY (processed_by) REFERENCES users (id),
-    CONSTRAINT chk_sales_returns_refund CHECK (refund_amount >= 0)
+    CONSTRAINT chk_sales_returns_return_value CHECK (return_value_amount >= 0),
+    CONSTRAINT chk_sales_returns_idempotency CHECK (
+        (idempotency_key IS NULL AND request_hash IS NULL)
+        OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL)
+    ),
+    INDEX idx_sales_returns_sale_date (sale_id, returned_at),
+    UNIQUE INDEX uk_sales_returns_idempotency_key (idempotency_key)
 ) ENGINE=InnoDB;
+
+SET @has_legacy_sales_return_value = (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'sales_returns' AND column_name = 'refund_amount'
+);
+SET @legacy_sales_return_value_query = IF(
+    @has_legacy_sales_return_value = 1,
+    'SELECT EXISTS(SELECT 1 FROM sales_returns WHERE refund_amount <> 0) INTO @legacy_sales_return_value_nonzero',
+    'SELECT 0 INTO @legacy_sales_return_value_nonzero'
+);
+PREPARE legacy_sales_return_value_stmt FROM @legacy_sales_return_value_query;
+EXECUTE legacy_sales_return_value_stmt;
+DEALLOCATE PREPARE legacy_sales_return_value_stmt;
+
+SET @sales_return_rename_value_ddl = IF(
+    @has_legacy_sales_return_value = 1 AND @legacy_sales_return_value_nonzero = 0
+        AND NOT EXISTS(
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = 'sales_returns' AND column_name = 'return_value_amount'
+        ),
+    'ALTER TABLE sales_returns RENAME COLUMN refund_amount TO return_value_amount',
+    'SELECT 1'
+);
+PREPARE sales_return_rename_value_stmt FROM @sales_return_rename_value_ddl;
+EXECUTE sales_return_rename_value_stmt;
+DEALLOCATE PREPARE sales_return_rename_value_stmt;
+
+ALTER TABLE sales_returns ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128) NULL;
+ALTER TABLE sales_returns ADD COLUMN IF NOT EXISTS request_hash CHAR(64) NULL;
+ALTER TABLE sales_returns ADD COLUMN IF NOT EXISTS return_value_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+ALTER TABLE sales_returns ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sales_returns ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE sales_returns ADD UNIQUE INDEX IF NOT EXISTS uk_sales_returns_idempotency_key (idempotency_key);
+ALTER TABLE sales_returns ADD INDEX IF NOT EXISTS idx_sales_returns_sale_date (sale_id, returned_at);
+UPDATE sales_returns SET reason = 'Legacy return' WHERE reason IS NULL OR CHAR_LENGTH(TRIM(reason)) = 0;
+ALTER TABLE sales_returns MODIFY COLUMN reason VARCHAR(255) NOT NULL;
+
+SET @sales_returns_value_check_ddl = IF(
+    EXISTS(
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE()
+            AND table_name = 'sales_returns'
+            AND constraint_name = 'chk_sales_returns_return_value'
+    ),
+    'SELECT 1',
+    'ALTER TABLE sales_returns ADD CONSTRAINT chk_sales_returns_return_value CHECK (return_value_amount >= 0)'
+);
+PREPARE sales_returns_value_check_stmt FROM @sales_returns_value_check_ddl;
+EXECUTE sales_returns_value_check_stmt;
+DEALLOCATE PREPARE sales_returns_value_check_stmt;
+
+SET @sales_returns_idempotency_check_ddl = IF(
+    EXISTS(
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE()
+            AND table_name = 'sales_returns'
+            AND constraint_name = 'chk_sales_returns_idempotency'
+    ),
+    'SELECT 1',
+    'ALTER TABLE sales_returns ADD CONSTRAINT chk_sales_returns_idempotency CHECK ((idempotency_key IS NULL AND request_hash IS NULL) OR (idempotency_key IS NOT NULL AND request_hash IS NOT NULL))'
+);
+PREPARE sales_returns_idempotency_check_stmt FROM @sales_returns_idempotency_check_ddl;
+EXECUTE sales_returns_idempotency_check_stmt;
+DEALLOCATE PREPARE sales_returns_idempotency_check_stmt;
+
+SET @sales_returns_reason_check_ddl = IF(
+    EXISTS(
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE()
+            AND table_name = 'sales_returns'
+            AND constraint_name = 'chk_sales_returns_reason'
+    ),
+    'SELECT 1',
+    'ALTER TABLE sales_returns ADD CONSTRAINT chk_sales_returns_reason CHECK (CHAR_LENGTH(TRIM(reason)) > 0)'
+);
+PREPARE sales_returns_reason_check_stmt FROM @sales_returns_reason_check_ddl;
+EXECUTE sales_returns_reason_check_stmt;
+DEALLOCATE PREPARE sales_returns_reason_check_stmt;
 
 CREATE TABLE IF NOT EXISTS sales_return_items (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,
@@ -456,7 +568,10 @@ CREATE TABLE IF NOT EXISTS sales_return_items (
     sale_item_id BIGINT NOT NULL,
     product_id BIGINT NOT NULL,
     quantity DECIMAL(19, 4) NOT NULL,
-    refund_amount DECIMAL(19, 4) NOT NULL,
+    previously_returned_quantity DECIMAL(19, 4) NOT NULL DEFAULT 0.0000,
+    disposition ENUM('RESTOCK', 'DO_NOT_RESTOCK') NOT NULL DEFAULT 'DO_NOT_RESTOCK',
+    return_value_amount DECIMAL(19, 4) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_sales_return_items_return
         FOREIGN KEY (sales_return_id) REFERENCES sales_returns (id),
     CONSTRAINT fk_sales_return_items_sale_item
@@ -464,9 +579,99 @@ CREATE TABLE IF NOT EXISTS sales_return_items (
     CONSTRAINT fk_sales_return_items_product
         FOREIGN KEY (product_id) REFERENCES products (id),
     CONSTRAINT chk_sales_return_items_values CHECK (
-        quantity > 0 AND refund_amount >= 0
-    )
+        quantity > 0 AND previously_returned_quantity >= 0 AND return_value_amount >= 0
+    ),
+    UNIQUE KEY uk_sales_return_items_return_sale_item (sales_return_id, sale_item_id),
+    INDEX idx_sales_return_items_sale_item (sale_item_id)
 ) ENGINE=InnoDB;
+
+SET @has_legacy_return_item_value = (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'sales_return_items' AND column_name = 'refund_amount'
+);
+SET @legacy_return_item_value_query = IF(
+    @has_legacy_return_item_value = 1,
+    'SELECT EXISTS(SELECT 1 FROM sales_return_items WHERE refund_amount <> 0) INTO @legacy_return_item_value_nonzero',
+    'SELECT 0 INTO @legacy_return_item_value_nonzero'
+);
+PREPARE legacy_return_item_value_stmt FROM @legacy_return_item_value_query;
+EXECUTE legacy_return_item_value_stmt;
+DEALLOCATE PREPARE legacy_return_item_value_stmt;
+
+SET @sales_return_item_rename_value_ddl = IF(
+    @has_legacy_return_item_value = 1 AND @legacy_return_item_value_nonzero = 0
+        AND NOT EXISTS(
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = 'sales_return_items' AND column_name = 'return_value_amount'
+        ),
+    'ALTER TABLE sales_return_items RENAME COLUMN refund_amount TO return_value_amount',
+    'SELECT 1'
+);
+PREPARE sales_return_item_rename_value_stmt FROM @sales_return_item_rename_value_ddl;
+EXECUTE sales_return_item_rename_value_stmt;
+DEALLOCATE PREPARE sales_return_item_rename_value_stmt;
+
+ALTER TABLE sales_return_items ADD COLUMN IF NOT EXISTS previously_returned_quantity DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+ALTER TABLE sales_return_items ADD COLUMN IF NOT EXISTS disposition ENUM('RESTOCK', 'DO_NOT_RESTOCK') NOT NULL DEFAULT 'DO_NOT_RESTOCK';
+ALTER TABLE sales_return_items ADD COLUMN IF NOT EXISTS return_value_amount DECIMAL(19, 4) NOT NULL DEFAULT 0.0000;
+ALTER TABLE sales_return_items ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE sales_return_items ADD UNIQUE INDEX IF NOT EXISTS uk_sales_return_items_return_sale_item (sales_return_id, sale_item_id);
+ALTER TABLE sales_return_items ADD INDEX IF NOT EXISTS idx_sales_return_items_sale_item (sale_item_id);
+
+SET @sales_return_items_check_ddl = IF(
+    EXISTS(
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE()
+            AND table_name = 'sales_return_items'
+            AND constraint_name = 'chk_sales_return_items_values_v2'
+    ),
+    'SELECT 1',
+    'ALTER TABLE sales_return_items ADD CONSTRAINT chk_sales_return_items_values_v2 CHECK (quantity > 0 AND previously_returned_quantity >= 0 AND return_value_amount >= 0)'
+);
+PREPARE sales_return_items_check_stmt FROM @sales_return_items_check_ddl;
+EXECUTE sales_return_items_check_stmt;
+DEALLOCATE PREPARE sales_return_items_check_stmt;
+
+CREATE TABLE IF NOT EXISTS sales_return_refunds (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    sales_return_id BIGINT NOT NULL,
+    processed_by BIGINT NOT NULL,
+    refund_number VARCHAR(50) NOT NULL UNIQUE,
+    payment_method ENUM('CASH', 'CARD', 'BANK_TRANSFER', 'OTHER') NOT NULL,
+    amount DECIMAL(19, 4) NOT NULL,
+    reference_number VARCHAR(100) NULL,
+    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    request_hash CHAR(64) NOT NULL,
+    refunded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_sales_return_refunds_return
+        FOREIGN KEY (sales_return_id) REFERENCES sales_returns (id),
+    CONSTRAINT fk_sales_return_refunds_processed_by
+        FOREIGN KEY (processed_by) REFERENCES users (id),
+    CONSTRAINT chk_sales_return_refunds_amount CHECK (amount > 0),
+    INDEX idx_sales_return_refunds_return_date (sales_return_id, refunded_at, id)
+) ENGINE=InnoDB;
+
+UPDATE sales s
+JOIN (
+    SELECT sale_id, SUM(return_value_amount) AS return_total
+    FROM sales_returns
+    WHERE status = 'COMPLETED'
+    GROUP BY sale_id
+) totals ON totals.sale_id = s.id
+SET s.amount_returned = totals.return_total
+WHERE s.amount_returned = 0.0000;
+
+UPDATE sales s
+JOIN (
+    SELECT r.sale_id, SUM(f.amount) AS refund_total
+    FROM sales_return_refunds f
+    JOIN sales_returns r ON r.id = f.sales_return_id
+    WHERE r.status = 'COMPLETED'
+    GROUP BY r.sale_id
+) totals ON totals.sale_id = s.id
+SET s.amount_refunded = totals.refund_total
+WHERE s.amount_refunded = 0.0000;
 
 CREATE TABLE IF NOT EXISTS stock_movements (
     id BIGINT PRIMARY KEY AUTO_INCREMENT,

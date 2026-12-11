@@ -24,6 +24,7 @@ import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.purchasing.port.InventoryReceivingResult;
 import com.smartstock.backend.purchasing.port.PurchaseReceiptLine;
 import com.smartstock.backend.sales.port.SaleStockLine;
+import com.smartstock.backend.sales.port.SaleReturnStockLine;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -307,6 +308,54 @@ public class InventoryServiceImpl implements InventoryService {
                 "SALE",
                 saleId,
                 "Sale " + saleId,
+                null,
+                null
+            ));
+        }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void restoreForReturn(Long salesReturnId, Long performedByUserId, List<SaleReturnStockLine> lines) {
+        if (salesReturnId == null || salesReturnId <= 0 || performedByUserId == null || performedByUserId <= 0
+            || lines == null || lines.isEmpty()) {
+            throw new InvalidRequestException("A valid return, actor, and restock lines are required.");
+        }
+        Map<Long, BigDecimal> quantities = new TreeMap<>();
+        for (SaleReturnStockLine line : lines) {
+            if (line.productId() == null || line.productId() <= 0) {
+                throw new InvalidRequestException("Return product ids must be positive.");
+            }
+            validateQuantity(line.quantity());
+            quantities.merge(line.productId(), line.quantity(), BigDecimal::add);
+        }
+
+        Map<Long, Product> products = new TreeMap<>();
+        for (Long productId : quantities.keySet()) {
+            Product product = productRepository.findByIdForUpdate(productId).orElseThrow(() ->
+                new ResourceNotFoundException("PRODUCT_NOT_FOUND", "Product with id '" + productId + "' was not found."));
+            products.put(productId, product);
+        }
+
+        for (Map.Entry<Long, BigDecimal> entry : quantities.entrySet()) {
+            Product product = products.get(entry.getKey());
+            InventoryBalance balance = inventoryBalanceRepository.findByProductIdForUpdate(entry.getKey())
+                .orElseGet(() -> inventoryBalanceRepository.save(new InventoryBalance(product)));
+            BigDecimal before = balance.getQuantityOnHand();
+            BigDecimal after = before.add(entry.getValue());
+            validateResultingQuantity(after);
+            balance.increaseOnHand(entry.getValue());
+            inventoryBalanceRepository.save(balance);
+            stockMovementRepository.save(new StockMovement(
+                product,
+                performedByUserId,
+                StockMovementType.SALE_RETURN,
+                entry.getValue(),
+                before,
+                after,
+                "SALES_RETURN",
+                salesReturnId,
+                "Sales return " + salesReturnId,
                 null,
                 null
             ));

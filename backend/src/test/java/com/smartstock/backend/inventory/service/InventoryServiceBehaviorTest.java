@@ -16,6 +16,7 @@ import com.smartstock.backend.inventory.repository.InventoryBalanceRepository;
 import com.smartstock.backend.inventory.repository.StockMovementRepository;
 import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
+import com.smartstock.backend.sales.port.SaleReturnStockLine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -236,6 +237,38 @@ class InventoryServiceBehaviorTest {
         assertEquals(new BigDecimal("5.0000"), balance.getQuantityOnHand());
         verify(inventoryBalanceRepository, never()).save(any(InventoryBalance.class));
         verify(stockMovementRepository, never()).save(any(StockMovement.class));
+    }
+
+    @Test
+    void returnRestorationAggregatesProductsAndWritesPositiveSaleReturnMovement() {
+        Product product = product(new BigDecimal("5.0000"));
+        InventoryBalance balance = balance(product, "4.0000", "1.0000");
+        when(productRepository.findByIdForUpdate(PRODUCT_ID)).thenReturn(Optional.of(product));
+        when(inventoryBalanceRepository.findByProductIdForUpdate(PRODUCT_ID)).thenReturn(Optional.of(balance));
+
+        service.restoreForReturn(55L, ACTOR_ID, java.util.List.of(
+            new SaleReturnStockLine(PRODUCT_ID, new BigDecimal("1.2500")),
+            new SaleReturnStockLine(PRODUCT_ID, new BigDecimal("0.7500"))
+        ));
+
+        assertEquals(new BigDecimal("6.0000"), balance.getQuantityOnHand());
+        ArgumentCaptor<StockMovement> captor = ArgumentCaptor.forClass(StockMovement.class);
+        verify(stockMovementRepository).save(captor.capture());
+        StockMovement movement = captor.getValue();
+        assertEquals(StockMovementType.SALE_RETURN, movement.getMovementType());
+        assertEquals(new BigDecimal("2.0000"), movement.getQuantity());
+        assertEquals(new BigDecimal("4.0000"), movement.getQuantityBefore());
+        assertEquals(new BigDecimal("6.0000"), movement.getQuantityAfter());
+        assertEquals("SALES_RETURN", movement.getReferenceType());
+        assertEquals(55L, movement.getReferenceId());
+        assertEquals(ACTOR_ID, movement.getPerformedBy());
+
+        InOrder locksAndWrites = inOrder(productRepository, inventoryBalanceRepository,
+            stockMovementRepository);
+        locksAndWrites.verify(productRepository).findByIdForUpdate(PRODUCT_ID);
+        locksAndWrites.verify(inventoryBalanceRepository).findByProductIdForUpdate(PRODUCT_ID);
+        locksAndWrites.verify(inventoryBalanceRepository).save(balance);
+        locksAndWrites.verify(stockMovementRepository).save(any(StockMovement.class));
     }
 
     private void stubAdjustment(Product product, InventoryBalance balance) {
