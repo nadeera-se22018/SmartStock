@@ -920,3 +920,8 @@ SET @payments_actor_fk_sql = IF(
 PREPARE payments_actor_fk_stmt FROM @payments_actor_fk_sql;
 EXECUTE payments_actor_fk_stmt;
 DEALLOCATE PREPARE payments_actor_fk_stmt;
+
+ALTER TABLE sales_returns ADD INDEX IF NOT EXISTS idx_sales_returns_status_returned_at (status, returned_at);
+ALTER TABLE sales_return_refunds ADD INDEX IF NOT EXISTS idx_sales_return_refunds_refunded_at (refunded_at);
+ALTER TABLE products ADD INDEX IF NOT EXISTS idx_products_active_category_name (is_active, category_id, name);
+ALTER TABLE stock_movements ADD INDEX IF NOT EXISTS idx_stock_movements_created_id (created_at, id);
