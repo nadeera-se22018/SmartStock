@@ -3625,3 +3625,393 @@ Use real MySQL transactions/locking to verify:
 - [ ] `SalesReturnInventoryPort` uses mandatory transaction propagation and EPIC-05 product-then-balance lock order; inactive historical products may be restocked.
 - [ ] Sales return/refund authorization and same-transaction audit writing are accepted.
 - [ ] MySQL schema-evolution, concurrency, idempotency, refund-limit, audit, and inventory rollback tests are included before EPIC-08 is considered complete.
+
+# 22. Phase 5 Architecture — EPIC-09 Dashboard, Reporting, and Analytics
+
+## 22.1 Scope, Boundaries, and Key Trade-Offs
+
+EPIC-09 delivers a **strictly read-only** analytics and reporting module covering:
+
+1. **US-09.1** — Executive dashboard KPIs and recent activity (`GET /api/dashboard`).
+2. **US-09.2** — Time-bucketed sales trends (`DAY`, `WEEK`, `MONTH`) with zero-filled empty periods and consistent time-zone handling.
+3. **US-09.3** — All nine MVP operational and financial reports (sales summary, product-wise sales, inventory stock, low-stock products, purchase history, supplier transactions, sales returns, gross profit summary, stock movements).
+4. **US-09.4** — Filter-aware CSV streaming export for all reports and PDF export for the highest-priority reports.
+
+### Architectural boundaries
+
+- **Read-only CQRS-lite module:** `reporting` never mutates domain tables, never invokes command services, and never acquires write or pessimistic locks.
+- **No entity hydration:** Reporting queries project directly from MySQL into immutable Java `record` DTOs. They never return JPA entities.
+- **Single source of truth:** All numbers derive from persisted transactional tables (`sales`, `sale_items`, `sales_returns`, `sales_return_items`, `sales_return_refunds`, `purchase_orders`, `purchase_order_items`, `goods_receipts`, `inventory_balances`, `stock_movements`, `products`, `categories`, `suppliers`, `business_settings`). No parallel summary tables or caches are introduced in MVP.
+- **Boring technology choices & trade-offs:**
+  - **`NamedParameterJdbcTemplate` over JPQL/Criteria for analytics:** JPQL struggles with multi-table pre-aggregated subqueries, `UNION ALL`, and deterministic `DECIMAL` math without risking Hibernate N+1 or join fan-out. Plain parameterized SQL via `NamedParameterJdbcTemplate` gives exact query plans, zero entity-manager overhead, and clean chunked reads for CSV streaming. Trade-off: SQL strings are verified by MySQL integration tests rather than Hibernate metamodel compilation.
+  - **UTC-hour SQL bucketing + Java `ZoneId` roll-up over MySQL `CONVERT_TZ`:** MySQL's `CONVERT_TZ(ts, 'UTC', 'Asia/Colombo')` silently returns `NULL` on installations where `mysql_tzinfo_to_sql` has not been loaded. Grouping timestamps by UTC hour in SQL (bounded by the 366-day max range -> at most 8,784 rows) and rolling up into `DAY`/`WEEK`/`MONTH` buckets in Java using `java.time.ZoneId` is 100% DST-accurate, portable across every MySQL 8 setup, and trivially unit-testable.
+  - **Apache PDFBox 3.0.5 (already in `pom.xml`) over JasperReports/iText:** Zero new dependencies, consistent with EPIC-07 invoice PDFs, and predictable memory behavior.
+  - **No Redis / materialized views yet (Rule of Three):** At single-business MVP scale, properly indexed read-only MySQL 8 queries complete in milliseconds. Materialized summaries can be introduced later only if real query telemetry justifies the write-path complexity.
+
+## 22.2 Package Structure
+
+Add a dedicated top-level `reporting` feature package under `com.smartstock.backend`:
+
+```text
+backend/src/main/java/com/smartstock/backend/reporting/
+├── controller/
+│   ├── DashboardController.java
+│   └── ReportController.java
+├── dto/
+│   ├── common/
+│   │   ├── DateRangeCriteria.java
+│   │   ├── ReportFormat.java                 # CSV, PDF
+│   │   ├── TrendGranularity.java             # DAY, WEEK, MONTH
+│   │   └── ReportMetadataResponse.java       # generatedAt, from, to, timezone, currencyCode
+│   ├── dashboard/
+│   │   ├── DashboardResponse.java
+│   │   ├── DashboardKpiResponse.java
+│   │   ├── RecentTransactionResponse.java
+│   │   ├── SalesTrendResponse.java
+│   │   └── SalesTrendPointResponse.java
+│   └── report/
+│       ├── SalesSummaryReportResponse.java
+│       ├── SalesSummaryRowResponse.java
+│       ├── ProductSalesRowResponse.java
+│       ├── InventoryStockRowResponse.java
+│       ├── InventoryStockSummaryResponse.java
+│       ├── LowStockProductRowResponse.java
+│       ├── PurchaseHistoryRowResponse.java
+│       ├── SupplierTransactionRowResponse.java
+│       ├── SalesReturnReportRowResponse.java
+│       ├── GrossProfitReportResponse.java
+│       ├── GrossProfitPeriodRowResponse.java
+│       └── StockMovementReportRowResponse.java
+├── export/
+│   ├── CsvReportWriter.java
+│   ├── PdfReportRenderer.java
+│   └── ReportExportService.java
+├── repository/
+│   ├── DashboardQueryRepository.java
+│   ├── SalesReportQueryRepository.java
+│   ├── InventoryReportQueryRepository.java
+│   ├── PurchasingReportQueryRepository.java
+│   └── StockMovementReportQueryRepository.java
+└── service/
+    ├── DashboardService.java
+    ├── DashboardServiceImpl.java
+    ├── ReportService.java
+    ├── ReportServiceImpl.java
+    ├── ReportingDateRangeResolver.java
+    └── ReportingPeriodGenerator.java
+```
+
+Reuse existing `PageResponse<T>`, `ErrorCode`, `InvalidRequestException`, `BusinessRuleException`, `GlobalExceptionHandler`, and `BusinessSettingsRepository` (for `currency_code` and `business_name` in report headers).
+
+## 22.3 Financial Definitions, Queries, and Aggregations
+
+All monetary and quantity results use `BigDecimal` scaled to **4 decimal places** (`DECIMAL(19,4)`, `RoundingMode.HALF_UP`), matching EPIC-07 and EPIC-08. Percentages (e.g., `grossMarginPercent`) use 4-decimal `HALF_UP` scale.
+
+### Global Status & Anti-Fan-Out Rules
+
+1. **Sales inclusion:** Include `sales.status IN ('COMPLETED', 'PARTIALLY_RETURNED', 'RETURNED')`; always exclude `CANCELLED`.
+2. **Returns inclusion:** Include `sales_returns.status = 'COMPLETED'`; always exclude legacy `CANCELLED` rows.
+3. **Purchase orders inclusion:**
+   - **Outstanding POs:** `purchase_orders.status IN ('SUBMITTED', 'PARTIALLY_RECEIVED')`.
+   - **Supplier spend / purchase history:** Exclude `CANCELLED` from spend totals unless the user explicitly filters by `status=CANCELLED` in purchase history.
+4. **Preventing join multiplication (fan-out):** Never flat-join `sales` -> `sale_items` -> `sales_return_items` -> `sales_return_refunds` in a single `GROUP BY`. Pre-aggregate child tables in MySQL 8 CTEs or derived subqueries keyed by `sale_id`, `sale_item_id`, or `sales_return_id` before joining.
+5. **Missing inventory balances:** Always use `products LEFT JOIN inventory_balances` with `COALESCE(ib.quantity_on_hand, 0.0000)` and `COALESCE(ib.quantity_reserved, 0.0000)` so products with no balance row yet are accurately counted as zero stock and out of stock.
+
+### A. Dashboard KPIs (`US-09.1`)
+
+| KPI | Scope | Exact Formula / Source |
+|---|---|---|
+| `totalGrossSales` | Period (`sale_date`) | `COALESCE(SUM(s.total_amount), 0)` where `s.status <> 'CANCELLED'` |
+| `totalReturnsCredited` | Period (`returned_at`) | `COALESCE(SUM(r.return_value_amount), 0)` where `r.status = 'COMPLETED'` and `r.returned_at` in period |
+| `totalNetSales` | Period | `totalGrossSales - totalReturnsCredited` |
+| `completedSalesCount` | Period (`sale_date`) | `COUNT(s.id)` where `s.status <> 'CANCELLED'` |
+| `grossProfitEstimate` | Period | `netRevenueExTax - netCogs` (defined in Gross Profit formula below) |
+| `inventoryValuation` | Point-in-time (live) | `COALESCE(SUM(COALESCE(ib.quantity_on_hand, 0) * p.cost_price), 0)` where `p.is_active = TRUE` |
+| `lowStockCount` | Point-in-time (live) | `COUNT(p.id)` where `p.is_active = TRUE` and `COALESCE(ib.quantity_on_hand, 0) <= p.reorder_level` |
+| `outOfStockCount` | Point-in-time (live) | `COUNT(p.id)` where `p.is_active = TRUE` and `COALESCE(ib.quantity_on_hand, 0) = 0` *(subset of `lowStockCount` per US-05.4)* |
+| `outstandingPurchaseOrdersCount` | Point-in-time (live) | `COUNT(po.id)` where `po.status IN ('SUBMITTED', 'PARTIALLY_RECEIVED')` |
+| `outstandingPurchaseOrdersValue` | Point-in-time (live) | `COALESCE(SUM(po.total_amount), 0)` where `po.status IN ('SUBMITTED', 'PARTIALLY_RECEIVED')` |
+| `recentTransactions` | Latest N (default 10, max 25) | `UNION ALL` of top N from `sales` (`SALE`), `sales_returns` (`SALES_RETURN`), and `goods_receipts` (`GOODS_RECEIPT`) ordered by `occurred_at DESC, reference_id DESC` |
+
+> **Period-attribution trade-off (Returns):** Attributing returns by `sales_returns.returned_at` (accounting-period basis) rather than `sales.sale_date` ensures closed prior periods do not silently change when a customer returns an item next month. All period-based sales, trend, and gross profit queries use `sale_date` for sales and `returned_at` for returns.
+
+### B. Gross Profit Estimate Formula (`US-09.1` & `US-09.3`)
+
+Because FIFO/batch valuation is explicitly deferred out of MVP (`BA_Agile_Backlog.md`), gross profit uses the immutable `sale_items.cost_price` snapshot captured at the time of sale:
+
+```text
+grossRevenueExTax     = SUM(si.line_subtotal - si.discount_amount)        [sales in period, status <> 'CANCELLED']
+grossCogs             = SUM(si.quantity * si.cost_price)                  [sales in period, status <> 'CANCELLED']
+
+returnedRevenueExTax  = SUM(
+    HALF_UP_4((si.line_subtotal - si.discount_amount) * sri.quantity / si.quantity)
+)                                                                         [completed returns with returned_at in period]
+
+restockedCogs         = SUM(
+    CASE WHEN sri.disposition = 'RESTOCK'
+         THEN sri.quantity * si.cost_price
+         ELSE 0.0000
+    END
+)                                                                         [completed returns with returned_at in period]
+
+netRevenueExTax       = grossRevenueExTax - returnedRevenueExTax
+netCogs               = grossCogs - restockedCogs
+grossProfitEstimate   = netRevenueExTax - netCogs
+grossMarginPercent    = (netRevenueExTax == 0)
+                        ? 0.0000
+                        : HALF_UP_4((grossProfitEstimate / netRevenueExTax) * 100)
+```
+
+*Why `RESTOCK` vs `DO_NOT_RESTOCK` matters:* When damaged goods are returned as `DO_NOT_RESTOCK`, revenue is reversed, but the cost of goods is not recovered back into sellable inventory — so `netCogs` stays higher and gross profit accurately reflects the shrinkage/loss.
+
+### C. Sales Trends (`US-09.2`) & All 9 MVP Reports (`US-09.3`)
+
+| # | Report | Source Tables | Grouping / Granularity | Key Output Columns |
+|---|---|---|---|---|
+| 1 | **Sales Summary / Trends** | `sales`, `sales_returns`, `sales_return_refunds` | `DAY`, `WEEK` (ISO Mon–Sun), or `MONTH` in requested `timezone`; **empty buckets zero-filled** | `periodKey`, `periodStart`, `periodEnd`, `salesCount`, `grossSales`, `discountTotal`, `taxTotal`, `returnsCredited`, `netSales`, `amountCollected`, `refundsPaid`, `netCollected` |
+| 2 | **Product-wise Sales** | `sale_items` JOIN `sales` JOIN `products` LEFT JOIN `categories` + pre-aggregated `sales_return_items` | Grouped by `product_id` (paginated) | `productId`, `sku`, `productName`, `categoryName`, `unitsSold`, `unitsReturned`, `netUnitsSold`, `grossRevenueExTax`, `taxAmount`, `grossSales`, `returnsCredited`, `netSales`, `estimatedCogs`, `grossProfitEstimate` |
+| 3 | **Inventory Stock** | `products` LEFT JOIN `inventory_balances` LEFT JOIN `categories` | Per product (paginated) + summary header (`totalValuation`, `totalRetailValue`, `totalSkus`) | `productId`, `sku`, `barcode`, `productName`, `categoryName`, `unit`, `active`, `quantityOnHand`, `quantityReserved`, `availableQuantity`, `reorderLevel`, `costPrice`, `sellingPrice`, `stockValuation`, `stockStatus` (`IN_STOCK` / `LOW_STOCK` / `OUT_OF_STOCK`) |
+| 4 | **Low-Stock Products** | `products` LEFT JOIN `inventory_balances` LEFT JOIN `categories` | Active products where `COALESCE(quantity_on_hand, 0) <= reorder_level` (paginated) | `productId`, `sku`, `productName`, `categoryName`, `quantityOnHand`, `availableQuantity`, `reorderLevel`, `shortfallQuantity` (`GREATEST(0, reorder_level - quantity_on_hand)`), `stockStatus` (`LOW_STOCK` / `OUT_OF_STOCK`), `costPrice`, `estimatedReorderCost` |
+| 5 | **Purchase History** | `purchase_orders` JOIN `suppliers` JOIN `users` + pre-aggregated `purchase_order_items` | Per PO (paginated) | `purchaseOrderId`, `orderNumber`, `supplierId`, `supplierName`, `status`, `orderDate`, `expectedDate`, `itemCount`, `totalOrderedQuantity`, `totalReceivedQuantity`, `subtotal`, `taxAmount`, `totalAmount`, `createdByUsername` |
+| 6 | **Supplier Transactions** | `suppliers` LEFT JOIN pre-aggregated `purchase_orders` + pre-aggregated `goods_receipts` | Grouped by `supplier_id` (paginated) | `supplierId`, `supplierName`, `active`, `totalOrderCount`, `outstandingOrderCount`, `receivedOrderCount`, `cancelledOrderCount`, `totalOrderedAmount`, `outstandingAmount`, `goodsReceiptCount`, `lastOrderDate` |
+| 7 | **Sales Returns** | `sales_returns` JOIN `sales` JOIN `users` + pre-aggregated `sales_return_items` + pre-aggregated `sales_return_refunds` | Per completed return (paginated) | `returnId`, `returnNumber`, `saleId`, `invoiceNumber`, `returnedAt`, `reason`, `processedByUsername`, `totalReturnedQuantity`, `restockedQuantity`, `nonRestockedQuantity`, `returnValueAmount`, `refundedAmount`, `unrefundedCredit` |
+| 8 | **Gross Profit Summary** | `sales`, `sale_items`, `sales_returns`, `sales_return_items` | Overall summary totals + time-bucketed breakdown (`DAY`/`WEEK`/`MONTH`, zero-filled) | Summary + per-period: `grossRevenueExTax`, `returnedRevenueExTax`, `netRevenueExTax`, `grossCogs`, `restockedCogs`, `netCogs`, `grossProfitEstimate`, `grossMarginPercent` |
+| 9 | **Stock Movements** | `stock_movements` JOIN `products` JOIN `users` | Per movement row (paginated) | `movementId`, `createdAt`, `productId`, `sku`, `productName`, `movementType`, `quantity`, `quantityBefore`, `quantityAfter`, `referenceType`, `referenceId`, `reason`, `performedByUsername` |
+
+## 22.4 Filtering, Date-Range, Time-Zone, and Pagination Rules
+
+### Date-range and time-zone semantics
+
+- **Inputs:** `from` (`LocalDate`, ISO `yyyy-MM-dd`), `to` (`LocalDate`, ISO `yyyy-MM-dd`), `timezone` (IANA zone ID, e.g., `UTC`, `Asia/Colombo`; defaults to `UTC`).
+- **Default range:** If both `from` and `to` are omitted, default to the last **30 inclusive calendar days** ending today in `timezone` (`[today - 29 days, today]`). If only one of `from` or `to` is provided, reject with `400 VALIDATION_FAILED`.
+- **Half-open timestamp conversion:** For `TIMESTAMP` columns (`sale_date`, `returned_at`, `created_at`, `received_at`), `ReportingDateRangeResolver` converts inclusive calendar dates into `[startInstant, endInstantExclusive)`:
+  ```text
+  startInstant        = from.atStartOfDay(zoneId).toInstant()
+  endInstantExclusive = to.plusDays(1).atStartOfDay(zoneId).toInstant()
+  ```
+  SQL predicates use `ts >= :startInstant AND ts < :endInstantExclusive` — index-friendly and free of millisecond boundary bugs.
+- **DATE columns:** For `purchase_orders.order_date` (`DATE`), use `order_date >= :fromDate AND order_date <= :toDate`.
+- **Guardrails:**
+  - Reject `from.isAfter(to)` -> `400 VALIDATION_FAILED`.
+  - Reject invalid IANA `timezone` -> `400 VALIDATION_FAILED`.
+  - Reject spans exceeding **366 days** (`smartstock.reporting.max-date-range-days=366`) on date-ranged reports -> `400 VALIDATION_FAILED`.
+
+### Filter parameters by report
+
+| Report | Supported Filters |
+|---|---|
+| Dashboard | `from`, `to`, `timezone`, `recentLimit` (`1..25`, default `10`) |
+| Sales Summary / Trends | `from`, `to`, `timezone`, `groupBy` (`DAY`, `WEEK`, `MONTH`; default `DAY`) |
+| Product-wise Sales | `from`, `to`, `timezone`, `categoryId`, `productId`, `search` (SKU/name) |
+| Inventory Stock | `categoryId`, `search` (SKU/name/barcode), `stockStatus` (`ALL`, `IN_STOCK`, `LOW_STOCK`, `OUT_OF_STOCK`), `active` (default `true`) |
+| Low-Stock Products | `categoryId`, `search`, `outOfStockOnly` (default `false`) |
+| Purchase History | `from`, `to`, `supplierId`, `status` |
+| Supplier Transactions | `from`, `to`, `supplierId`, `active` (optional) |
+| Sales Returns | `from`, `to`, `timezone`, `cashierId` (processedBy), `disposition` (`RESTOCK`, `DO_NOT_RESTOCK`), `search` (return/invoice number) |
+| Gross Profit Summary | `from`, `to`, `timezone`, `groupBy` (`DAY`, `WEEK`, `MONTH`; default `DAY`), `categoryId` |
+| Stock Movements | `from`, `to`, `timezone`, `productId`, `movementType`, `performedBy` |
+
+### Pagination and sort allowlists
+
+- Reuse `PageResponse<T>` for all tabular reports: `page >= 0` (default `0`), `1 <= size <= 100` (default `20`).
+- Reject invalid `page`, `size`, unknown sort field, or invalid direction with `400 VALIDATION_FAILED`.
+- Every query appends a deterministic tie-breaker (`id DESC` or `product_id ASC`) so page boundaries never drift or duplicate rows.
+
+| Report | Allowlisted Sort Fields | Default Sort |
+|---|---|---|
+| Product-wise Sales | `netSales`, `unitsSold`, `grossProfitEstimate`, `productName`, `sku` | `netSales,desc` |
+| Inventory Stock | `productName`, `sku`, `quantityOnHand`, `stockValuation` | `productName,asc` |
+| Low-Stock Products | `shortfallQuantity`, `quantityOnHand`, `productName`, `sku` | `shortfallQuantity,desc` |
+| Purchase History | `orderDate`, `orderNumber`, `totalAmount`, `status` | `orderDate,desc` |
+| Supplier Transactions | `totalOrderedAmount`, `outstandingAmount`, `totalOrderCount`, `supplierName` | `totalOrderedAmount,desc` |
+| Sales Returns | `returnedAt`, `returnValueAmount`, `returnNumber` | `returnedAt,desc` |
+| Stock Movements | `createdAt`, `quantity`, `movementType` | `createdAt,desc` |
+
+*(Time-series endpoints — Sales Summary/Trends and Gross Profit period breakdown — are naturally bounded to <= 366 rows and always ordered chronologically `periodStart ASC` without pagination.)*
+
+## 22.5 Export and Response DTO Strategy
+
+### Response DTO conventions
+
+- Immutable Java `record`s only.
+- Include `ReportMetadataResponse(Instant generatedAt, LocalDate from, LocalDate to, String timezone, String currencyCode)` on aggregate/summary responses (`DashboardResponse`, `SalesTrendResponse`, `SalesSummaryReportResponse`, `GrossProfitReportResponse`).
+- Never include password hashes, JWT tokens, internal version numbers, or raw JPA entities.
+
+### CSV Export (`US-09.4` — Primary Export Format)
+
+- **Supported on all 9 MVP reports.**
+- **Streaming architecture:** Controllers return `ResponseEntity<StreamingResponseBody>` with:
+  - `Content-Type: text/csv; charset=UTF-8`
+  - `Content-Disposition: attachment; filename="<report-slug>-<from>-to-<to>.csv"` (or `<report-slug>-<date>.csv` for point-in-time inventory reports)
+  - `Cache-Control: no-store`
+- **Bounded memory:** `ReportExportService` fetches rows in fixed batches (default `500` rows per query page) and flushes each batch through `CsvReportWriter` directly to the HTTP output stream. Never buffer an entire multi-thousand-row report in a `List` or `byte[]`.
+- **Hard safety cap:** Enforce `smartstock.reporting.export.max-csv-rows=100000`. Check total count before starting the stream so overshooting returns a clean `409` (`REPORT_EXPORT_LIMIT_EXCEEDED`) instead of a truncated 200 CSV.
+- **RFC 4180 + CSV Formula Injection Mitigation:** Quote fields containing commas, quotes, or newlines (doubling internal `"`). Prefix any text cell starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading single quote (`'`) to prevent spreadsheet formula execution.
+
+### PDF Export (`US-09.4` — Highest-Priority Reports)
+
+- **Library:** Existing `org.apache.pdfbox:pdfbox:3.0.5` via `PdfReportRenderer`.
+- **MVP PDF-enabled reports (5 highest-priority):**
+  1. `sales-summary`
+  2. `product-sales`
+  3. `inventory-stock`
+  4. `low-stock`
+  5. `gross-profit`
+  *(Requesting `format=PDF` on the remaining 4 reports returns `501 NOT_IMPLEMENTED` via `FeatureNotImplementedException`, signaling CSV-only support cleanly.)*
+- **Layout:** Business name from `business_settings`, report title, applied date range/filters, timezone, currency code, generation timestamp, KPI summary block, paginated tabular rows with repeating table headers, and page numbers (`Page X of Y`).
+- **Safety cap:** Enforce `smartstock.reporting.export.max-pdf-rows=2000` before rendering; if exceeded, reject with `409` (`REPORT_EXPORT_LIMIT_EXCEEDED`) advising narrower filters or CSV export.
+
+## 22.6 Read-Only Transaction, Schema Indexing, and Performance Strategy
+
+### Transaction discipline
+
+- Annotate `DashboardServiceImpl`, `ReportServiceImpl`, and `ReportExportService` read methods with `@Transactional(readOnly = true)`.
+- Never call `SELECT ... FOR UPDATE` or acquire pessimistic locks in `reporting`.
+- For streaming CSV exports, open a read-only transaction per batch (via `TransactionTemplate` with `setReadOnly(true)`) rather than holding one long-lived database transaction open while a slow client drains the HTTP stream. This protects connection pool availability and avoids InnoDB MVCC undo-log retention.
+
+### Schema index additions (`schema.sql`)
+
+Following SmartStock's idempotent `schema.sql` convention (no Flyway), add only the missing composite indexes that reporting queries directly hit:
+
+```sql
+ALTER TABLE sales_returns ADD INDEX IF NOT EXISTS idx_sales_returns_status_returned_at (status, returned_at);
+ALTER TABLE sales_return_refunds ADD INDEX IF NOT EXISTS idx_sales_return_refunds_refunded_at (refunded_at);
+ALTER TABLE products ADD INDEX IF NOT EXISTS idx_products_active_category_name (is_active, category_id, name);
+ALTER TABLE stock_movements ADD INDEX IF NOT EXISTS idx_stock_movements_created_id (created_at, id);
+```
+
+Existing indexes already support the remaining paths:
+- `sales`: `idx_sales_status_date (status, sale_date)`, `idx_sales_sale_date (sale_date)`
+- `sale_items`: `uk_sale_items_sale_product (sale_id, product_id)`, `idx_sale_items_product (product_id)`
+- `purchase_orders`: `idx_purchase_orders_status_date (status, order_date)`, `idx_purchase_orders_supplier_date (supplier_id, order_date)`
+- `stock_movements`: `idx_stock_movements_product_date (product_id, created_at)`, `idx_stock_movements_type_date (movement_type, created_at)`
+
+## 22.7 Repositories and Service Contracts
+
+### Query Repositories (`NamedParameterJdbcTemplate`)
+
+- `DashboardQueryRepository`:
+  - `fetchSalesAndReturnsSummary(Instant start, Instant endExclusive)`
+  - `fetchGrossProfitTotals(Instant start, Instant endExclusive, Long categoryId)`
+  - `fetchLiveInventorySnapshot()` (valuation, low-stock count, out-of-stock count)
+  - `fetchOutstandingPurchaseOrderSnapshot()`
+  - `fetchRecentTransactions(int limit)`
+  - `fetchHourlySalesAndReturns(Instant start, Instant endExclusive)` (for timezone-safe trend roll-up)
+- `SalesReportQueryRepository`:
+  - `fetchHourlySalesSummary(Instant start, Instant endExclusive)`
+  - `fetchHourlyGrossProfit(Instant start, Instant endExclusive, Long categoryId)`
+  - `findProductSales(ProductSalesCriteria criteria, Pageable pageable)` + `countProductSales(...)`
+  - `findSalesReturns(SalesReturnReportCriteria criteria, Pageable pageable)` + `countSalesReturns(...)`
+- `InventoryReportQueryRepository`:
+  - `findInventoryStock(InventoryStockCriteria criteria, Pageable pageable)` + `countInventoryStock(...)` + `fetchInventoryStockSummary(...)`
+  - `findLowStockProducts(LowStockCriteria criteria, Pageable pageable)` + `countLowStockProducts(...)`
+- `PurchasingReportQueryRepository`:
+  - `findPurchaseHistory(PurchaseHistoryCriteria criteria, Pageable pageable)` + `countPurchaseHistory(...)`
+  - `findSupplierTransactions(SupplierTransactionCriteria criteria, Pageable pageable)` + `countSupplierTransactions(...)`
+- `StockMovementReportQueryRepository`:
+  - `findStockMovements(StockMovementReportCriteria criteria, Pageable pageable)` + `countStockMovements(...)`
+
+### Service Interfaces
+
+```java
+public interface DashboardService {
+    DashboardResponse getDashboard(LocalDate from, LocalDate to, String timezone, Integer recentLimit);
+    SalesTrendResponse getSalesTrends(LocalDate from, LocalDate to, TrendGranularity groupBy, String timezone);
+}
+
+public interface ReportService {
+    SalesSummaryReportResponse getSalesSummary(LocalDate from, LocalDate to, TrendGranularity groupBy, String timezone);
+    PageResponse<ProductSalesRowResponse> getProductSales(ProductSalesCriteria criteria);
+    InventoryStockReportResponse getInventoryStock(InventoryStockCriteria criteria);
+    PageResponse<LowStockProductRowResponse> getLowStockProducts(LowStockCriteria criteria);
+    PageResponse<PurchaseHistoryRowResponse> getPurchaseHistory(PurchaseHistoryCriteria criteria);
+    PageResponse<SupplierTransactionRowResponse> getSupplierTransactions(SupplierTransactionCriteria criteria);
+    PageResponse<SalesReturnReportRowResponse> getSalesReturns(SalesReturnReportCriteria criteria);
+    GrossProfitReportResponse getGrossProfitSummary(LocalDate from, LocalDate to, TrendGranularity groupBy, String timezone, Long categoryId);
+    PageResponse<StockMovementReportRowResponse> getStockMovements(StockMovementReportCriteria criteria);
+}
+```
+
+## 22.8 REST API Contract
+
+### Dashboard endpoints (`/api/dashboard`)
+
+| Method & Path | Description | Success Response |
+|---|---|---|
+| `GET /api/dashboard` | KPIs + live stock/PO snapshots + recent transactions (`from`, `to`, `timezone`, `recentLimit`) | `200 OK` `DashboardResponse` |
+| `GET /api/dashboard/sales-trends` | Zero-filled sales trend series (`from`, `to`, `groupBy`, `timezone`) | `200 OK` `SalesTrendResponse` |
+
+### Report & Export endpoints (`/api/reports`)
+
+Every report exposes a JSON endpoint and a sibling `/export?format=CSV|PDF` endpoint accepting the **exact same filter query parameters** (excluding `page`/`size` on export):
+
+| Report | JSON Endpoint (`200 OK`) | Export Endpoint (`200 OK`) | PDF Support |
+|---|---|---|---|
+| Daily/weekly/monthly sales | `GET /api/reports/sales-summary` | `GET /api/reports/sales-summary/export?format=CSV\|PDF` | Yes |
+| Product-wise sales | `GET /api/reports/product-sales` | `GET /api/reports/product-sales/export?format=CSV\|PDF` | Yes |
+| Inventory stock | `GET /api/reports/inventory-stock` | `GET /api/reports/inventory-stock/export?format=CSV\|PDF` | Yes |
+| Low-stock products | `GET /api/reports/low-stock` | `GET /api/reports/low-stock/export?format=CSV\|PDF` | Yes |
+| Purchase history | `GET /api/reports/purchase-history` | `GET /api/reports/purchase-history/export?format=CSV` | CSV only (`501` for PDF) |
+| Supplier transactions | `GET /api/reports/supplier-transactions` | `GET /api/reports/supplier-transactions/export?format=CSV` | CSV only (`501` for PDF) |
+| Sales returns | `GET /api/reports/sales-returns` | `GET /api/reports/sales-returns/export?format=CSV` | CSV only (`501` for PDF) |
+| Gross profit summary | `GET /api/reports/gross-profit` | `GET /api/reports/gross-profit/export?format=CSV\|PDF` | Yes |
+| Stock movements | `GET /api/reports/stock-movements` | `GET /api/reports/stock-movements/export?format=CSV` | CSV only (`501` for PDF) |
+
+### Error semantics (shared `ErrorResponse` via `GlobalExceptionHandler`)
+
+| Failure | Status & Code |
+|---|---|
+| Half-specified date range, `from > to`, range > 366 days, invalid timezone/granularity/format/sort/pagination | `400 VALIDATION_FAILED` |
+| Unauthenticated request | `401 AUTHENTICATION_REQUIRED` |
+| Role lacks permission for endpoint | `403 ACCESS_DENIED` |
+| Export row count exceeds CSV/PDF safety limit | `409 REPORT_EXPORT_LIMIT_EXCEEDED` |
+| PDF requested for a CSV-only report | `501 NOT_IMPLEMENTED` |
+
+## 22.9 Authorization Matrix
+
+Enforce server-side via `@PreAuthorize` under `@EnableMethodSecurity` (`SecurityConfig.java`), aligned with US-01.4:
+
+| Endpoint Group | `ADMIN` | `MANAGER` | `INVENTORY_STAFF` | `SALES_STAFF` |
+|---|:---:|:---:|:---:|:---:|
+| Dashboard KPIs & Sales Trends | Allow | Allow | Deny (`403`) | Deny (`403`) |
+| Sales Summary, Product Sales, Sales Returns, Gross Profit (JSON & Export) | Allow | Allow | Deny (`403`) | Deny (`403`) |
+| Purchase History, Supplier Transactions (JSON & Export) | Allow | Allow | Deny (`403`) | Deny (`403`) |
+| Inventory Stock, Low-Stock Products, Stock Movements (JSON & Export) | Allow | Allow | Allow | Deny (`403`) |
+
+*Rationale:* Financial/margin/revenue and supplier spend reports are restricted to `ADMIN` and `MANAGER`. `INVENTORY_STAFF` retains operational visibility into stock levels, low-stock alerts, and stock movements. `SALES_STAFF` continues using operational POS/customer endpoints (EPIC-06/07/08) without access to store-wide financial analytics.
+
+## 22.10 Testing Requirements
+
+### 1. Unit Tests
+- **`ReportingDateRangeResolverTest`:** Default 30-day window, half-specified range rejection, `from > to`, >366-day rejection, invalid timezone rejection, DST spring-forward/fall-back boundary conversions.
+- **`ReportingPeriodGeneratorTest`:** Zero-filling empty `DAY`, `WEEK` (ISO Monday start, year-boundary weeks), and `MONTH` buckets; chronological ordering.
+- **`DashboardServiceTest` & `ReportServiceTest`:** Sort allowlist enforcement, pagination bounds, gross profit & margin edge cases (zero net revenue -> `0.0000` margin, negative gross profit when returns exceed period sales, `RESTOCK` vs `DO_NOT_RESTOCK` COGS handling).
+- **`CsvReportWriterTest`:** RFC 4180 escaping (commas, quotes, newlines), UTF-8 encoding, formula-injection prefixing (`=`, `+`, `-`, `@`), multi-batch streaming without buffering.
+- **`PdfReportRendererTest`:** Valid PDF header (`%PDF-`), non-empty text extraction via PDFBox `PDFTextStripper`, multi-page header repetition, row-limit rejection (`409 REPORT_EXPORT_LIMIT_EXCEEDED`).
+
+### 2. Web & Security Tests (`@WebMvcTest` with Method Security)
+- **`DashboardControllerTest` & `ReportControllerTest`:**
+  - Verify `200`, `400`, `401`, `403`, `409`, `501` responses and shared `ErrorResponse` shape.
+  - Verify exact role matrix (`ADMIN`/`MANAGER` full access, `INVENTORY_STAFF` allowed only on inventory/low-stock/stock-movement endpoints and exports, `SALES_STAFF` denied `403` on all reporting/dashboard routes).
+  - Verify `Content-Type`, `Content-Disposition` filename, and `Cache-Control: no-store` headers on CSV and PDF exports.
+
+### 3. MySQL Repository & Calculation Integration Tests
+- **`DashboardQueryRepositoryTest` & `ReportQueryRepositoryTest`:**
+  - Verify exact 4-decimal arithmetic against seeded MySQL data: multiple sales, partial/full returns (`RESTOCK` and `DO_NOT_RESTOCK`), multiple partial refunds on one return (confirming **zero join fan-out**), and `CANCELLED` sales/returns excluded.
+  - Verify products without an `inventory_balances` row are counted in `outOfStockCount` and `lowStockCount` with `0.0000` valuation.
+  - Verify outstanding PO counts/values include only `SUBMITTED` and `PARTIALLY_RECEIVED`.
+  - Verify timezone bucketing places late-night UTC timestamps into the correct local calendar day/week/month.
+  - Verify pagination, sort allowlists, deterministic tie-breaking, and CSV batch-streaming completeness.
+
+## 22.11 Definition of Ready for EPIC-09
+
+- [ ] Read-only `NamedParameterJdbcTemplate` query repositories accepted for `reporting`.
+- [ ] Period attribution rule confirmed: sales by `sale_date`, returns by `returned_at`, live point-in-time inventory/PO snapshots.
+- [ ] Gross profit formula (`netRevenueExTax - (grossCogs - restockedCogs)`) using snapshot `sale_items.cost_price` confirmed.
+- [ ] UTC-hour SQL + Java `ZoneId` bucket roll-up and zero-fill strategy accepted.
+- [ ] 366-day max date-range guardrail and CSV (`100,000`) / PDF (`2,000`) export row limits accepted.
+- [ ] CSV formula-injection neutralization and chunked streaming (`StreamingResponseBody`) accepted.
+- [ ] Five MVP PDF reports (`sales-summary`, `product-sales`, `inventory-stock`, `low-stock`, `gross-profit`) via existing PDFBox 3.0.5 accepted.
+- [ ] Four idempotent reporting indexes approved for `schema.sql`.
+- [ ] Role authorization matrix (`ADMIN`/`MANAGER` full, `INVENTORY_STAFF` inventory-only, `SALES_STAFF` denied) confirmed.
+- [ ] Unit, `@WebMvcTest` security, and MySQL calculation/anti-fan-out integration tests required before EPIC-09 is complete.
