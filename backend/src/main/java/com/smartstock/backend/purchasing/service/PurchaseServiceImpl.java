@@ -7,6 +7,10 @@ import com.smartstock.backend.common.exception.DuplicateResourceException;
 import com.smartstock.backend.common.exception.InvalidRequestException;
 import com.smartstock.backend.common.exception.ResourceNotFoundException;
 import com.smartstock.backend.common.web.PageResponse;
+import com.smartstock.backend.kafka.DomainEventEnvelope;
+import com.smartstock.backend.kafka.PostCommitEventPublisher;
+import com.smartstock.backend.kafka.SmartStockTopics;
+import com.smartstock.backend.kafka.event.GoodsReceivedEvent;
 import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.purchasing.dto.GoodsReceiptCreateRequest;
@@ -31,6 +35,7 @@ import com.smartstock.backend.supplier.dto.SupplierPurchaseSummaryResponse;
 import com.smartstock.backend.supplier.entity.Supplier;
 import com.smartstock.backend.supplier.port.SupplierPurchaseHistoryReader;
 import com.smartstock.backend.supplier.repository.SupplierRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -71,6 +76,7 @@ public class PurchaseServiceImpl implements PurchaseService, SupplierPurchaseHis
     private final UserRepository userRepository;
     private final PurchaseMapper purchaseMapper;
     private final InventoryReceivingPort inventoryReceivingPort;
+    private final PostCommitEventPublisher eventPublisher;
 
     public PurchaseServiceImpl(
         PurchaseOrderRepository purchaseOrderRepository,
@@ -81,6 +87,29 @@ public class PurchaseServiceImpl implements PurchaseService, SupplierPurchaseHis
         PurchaseMapper purchaseMapper,
         InventoryReceivingPort inventoryReceivingPort
     ) {
+        this(
+            purchaseOrderRepository,
+            goodsReceiptRepository,
+            supplierRepository,
+            productRepository,
+            userRepository,
+            purchaseMapper,
+            inventoryReceivingPort,
+            PostCommitEventPublisher.noop()
+        );
+    }
+
+    @Autowired
+    public PurchaseServiceImpl(
+        PurchaseOrderRepository purchaseOrderRepository,
+        GoodsReceiptRepository goodsReceiptRepository,
+        SupplierRepository supplierRepository,
+        ProductRepository productRepository,
+        UserRepository userRepository,
+        PurchaseMapper purchaseMapper,
+        InventoryReceivingPort inventoryReceivingPort,
+        PostCommitEventPublisher eventPublisher
+    ) {
         this.purchaseOrderRepository = purchaseOrderRepository;
         this.goodsReceiptRepository = goodsReceiptRepository;
         this.supplierRepository = supplierRepository;
@@ -88,6 +117,7 @@ public class PurchaseServiceImpl implements PurchaseService, SupplierPurchaseHis
         this.userRepository = userRepository;
         this.purchaseMapper = purchaseMapper;
         this.inventoryReceivingPort = inventoryReceivingPort;
+        this.eventPublisher = eventPublisher != null ? eventPublisher : PostCommitEventPublisher.noop();
     }
 
     @Override
@@ -287,6 +317,31 @@ public class PurchaseServiceImpl implements PurchaseService, SupplierPurchaseHis
 
         order.recordReceipt(requestedQuantities);
         purchaseOrderRepository.save(order);
+        String aggregateId = String.valueOf(persistedReceipt.getId());
+        List<GoodsReceivedEvent.GoodsReceivedItemPayload> eventItems = quantitiesByProduct.entrySet().stream()
+            .map(entry -> new GoodsReceivedEvent.GoodsReceivedItemPayload(entry.getKey(), entry.getValue()))
+            .toList();
+        eventPublisher.publish(
+            SmartStockTopics.PURCHASING_GOODS_RECEIVED,
+            aggregateId,
+            DomainEventEnvelope.of(
+                "GOODS_RECEIVED",
+                SmartStockTopics.PURCHASING_GOODS_RECEIVED,
+                "GOODS_RECEIPT",
+                aggregateId,
+                new GoodsReceivedEvent(
+                    persistedReceipt.getId(),
+                    persistedReceipt.getReceiptNumber(),
+                    order.getId(),
+                    order.getPurchaseNumber(),
+                    order.getSupplier().getId(),
+                    receivedBy.getId(),
+                    statusAfterReceipt.name(),
+                    receivedAt,
+                    eventItems
+                )
+            )
+        );
         return purchaseMapper.toGoodsReceiptResponse(persistedReceipt, statusAfterReceipt);
     }
 

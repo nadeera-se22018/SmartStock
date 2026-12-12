@@ -31,7 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(properties = {
     "jwt.secret=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
-    "jwt.expiration-ms=3600000"
+    "jwt.expiration-ms=3600000",
+    "spring.kafka.listener.auto-startup=false"
 })
 @Transactional
 class DashboardQueryRepositoryTest {

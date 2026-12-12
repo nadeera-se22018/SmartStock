@@ -6,6 +6,10 @@ import com.smartstock.backend.common.exception.InvalidRequestException;
 import com.smartstock.backend.common.exception.ResourceNotFoundException;
 import com.smartstock.backend.customer.entity.Customer;
 import com.smartstock.backend.customer.repository.CustomerRepository;
+import com.smartstock.backend.kafka.DomainEventEnvelope;
+import com.smartstock.backend.kafka.PostCommitEventPublisher;
+import com.smartstock.backend.kafka.SmartStockTopics;
+import com.smartstock.backend.kafka.event.SaleCreatedEvent;
 import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.sales.dto.PaymentCreateRequest;
@@ -23,6 +27,7 @@ import com.smartstock.backend.sales.port.SaleStockLine;
 import com.smartstock.backend.sales.port.SalesInventoryPort;
 import com.smartstock.backend.sales.repository.PaymentRepository;
 import com.smartstock.backend.sales.repository.SaleRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.access.AccessDeniedException;
@@ -31,6 +36,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -51,6 +57,7 @@ public class SaleCommandWorker {
     private final SalePricingCalculator pricingCalculator;
     private final SalesInventoryPort inventoryPort;
     private final SaleMapper saleMapper;
+    private final PostCommitEventPublisher eventPublisher;
 
     public SaleCommandWorker(
         SaleRepository saleRepository,
@@ -62,6 +69,31 @@ public class SaleCommandWorker {
         SalesInventoryPort inventoryPort,
         SaleMapper saleMapper
     ) {
+        this(
+            saleRepository,
+            paymentRepository,
+            productRepository,
+            customerRepository,
+            invoiceNumberGenerator,
+            pricingCalculator,
+            inventoryPort,
+            saleMapper,
+            PostCommitEventPublisher.noop()
+        );
+    }
+
+    @Autowired
+    public SaleCommandWorker(
+        SaleRepository saleRepository,
+        PaymentRepository paymentRepository,
+        ProductRepository productRepository,
+        CustomerRepository customerRepository,
+        InvoiceNumberGenerator invoiceNumberGenerator,
+        SalePricingCalculator pricingCalculator,
+        SalesInventoryPort inventoryPort,
+        SaleMapper saleMapper,
+        PostCommitEventPublisher eventPublisher
+    ) {
         this.saleRepository = saleRepository;
         this.paymentRepository = paymentRepository;
         this.productRepository = productRepository;
@@ -70,6 +102,7 @@ public class SaleCommandWorker {
         this.pricingCalculator = pricingCalculator;
         this.inventoryPort = inventoryPort;
         this.saleMapper = saleMapper;
+        this.eventPublisher = eventPublisher != null ? eventPublisher : PostCommitEventPublisher.noop();
     }
 
     @Transactional
@@ -152,6 +185,29 @@ public class SaleCommandWorker {
             ));
         }
         saleRepository.saveAndFlush(sale);
+        String aggregateId = String.valueOf(sale.getId());
+        eventPublisher.publish(
+            SmartStockTopics.SALES_CREATED,
+            aggregateId,
+            DomainEventEnvelope.of(
+                "SALE_CREATED",
+                SmartStockTopics.SALES_CREATED,
+                "SALE",
+                aggregateId,
+                new SaleCreatedEvent(
+                    sale.getId(),
+                    sale.getInvoiceNumber(),
+                    customer == null ? null : customer.getId(),
+                    actor.getId(),
+                    sale.getTotalAmount(),
+                    sale.getAmountPaid(),
+                    sale.getPaymentStatus().name(),
+                    sale.getCurrencyCode(),
+                    preparedLines.size(),
+                    sale.getSaleDate() == null ? Instant.now() : sale.getSaleDate()
+                )
+            )
+        );
         return saleMapper.toResponse(sale);
     }
 

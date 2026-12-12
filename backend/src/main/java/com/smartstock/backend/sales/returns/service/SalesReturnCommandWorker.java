@@ -6,6 +6,10 @@ import com.smartstock.backend.common.exception.BusinessRuleException;
 import com.smartstock.backend.common.exception.DuplicateResourceException;
 import com.smartstock.backend.common.exception.InvalidRequestException;
 import com.smartstock.backend.common.exception.ResourceNotFoundException;
+import com.smartstock.backend.kafka.DomainEventEnvelope;
+import com.smartstock.backend.kafka.PostCommitEventPublisher;
+import com.smartstock.backend.kafka.SmartStockTopics;
+import com.smartstock.backend.kafka.event.SalesReturnRefundedEvent;
 import com.smartstock.backend.sales.entity.Sale;
 import com.smartstock.backend.sales.entity.SaleItem;
 import com.smartstock.backend.sales.entity.SaleStatus;
@@ -27,6 +31,7 @@ import com.smartstock.backend.sales.returns.repository.RefundRepository;
 import com.smartstock.backend.sales.returns.repository.SalesReturnItemRepository;
 import com.smartstock.backend.sales.returns.repository.SalesReturnRepository;
 import com.smartstock.backend.sales.repository.SaleRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
@@ -55,6 +60,7 @@ public class SalesReturnCommandWorker {
     private final SalesReturnInventoryPort inventoryPort;
     private final AuditLogWriter auditLogWriter;
     private final SalesReturnMapper salesReturnMapper;
+    private final PostCommitEventPublisher eventPublisher;
 
     public SalesReturnCommandWorker(
         SaleRepository saleRepository,
@@ -65,6 +71,29 @@ public class SalesReturnCommandWorker {
         AuditLogWriter auditLogWriter,
         SalesReturnMapper salesReturnMapper
     ) {
+        this(
+            saleRepository,
+            salesReturnRepository,
+            salesReturnItemRepository,
+            refundRepository,
+            inventoryPort,
+            auditLogWriter,
+            salesReturnMapper,
+            PostCommitEventPublisher.noop()
+        );
+    }
+
+    @Autowired
+    public SalesReturnCommandWorker(
+        SaleRepository saleRepository,
+        SalesReturnRepository salesReturnRepository,
+        SalesReturnItemRepository salesReturnItemRepository,
+        RefundRepository refundRepository,
+        SalesReturnInventoryPort inventoryPort,
+        AuditLogWriter auditLogWriter,
+        SalesReturnMapper salesReturnMapper,
+        PostCommitEventPublisher eventPublisher
+    ) {
         this.saleRepository = saleRepository;
         this.salesReturnRepository = salesReturnRepository;
         this.salesReturnItemRepository = salesReturnItemRepository;
@@ -72,6 +101,7 @@ public class SalesReturnCommandWorker {
         this.inventoryPort = inventoryPort;
         this.auditLogWriter = auditLogWriter;
         this.salesReturnMapper = salesReturnMapper;
+        this.eventPublisher = eventPublisher != null ? eventPublisher : PostCommitEventPublisher.noop();
     }
 
     @Transactional
@@ -220,6 +250,29 @@ public class SalesReturnCommandWorker {
             "amount", request.amount(),
             "paymentMethod", request.paymentMethod().name()
         ));
+        String aggregateId = String.valueOf(refund.getId());
+        eventPublisher.publish(
+            SmartStockTopics.SALES_RETURN_REFUNDED,
+            aggregateId,
+            DomainEventEnvelope.of(
+                "SALES_RETURN_REFUNDED",
+                SmartStockTopics.SALES_RETURN_REFUNDED,
+                "SALES_RETURN_REFUND",
+                aggregateId,
+                new SalesReturnRefundedEvent(
+                    refund.getId(),
+                    refund.getRefundNumber(),
+                    salesReturn.getId(),
+                    salesReturn.getReturnNumber(),
+                    sale.getId(),
+                    sale.getInvoiceNumber(),
+                    request.amount(),
+                    request.paymentMethod().name(),
+                    reference,
+                    actor.getId()
+                )
+            )
+        );
         return new RefundCommandResult(salesReturnMapper.toResponse(refund), false);
     }
 

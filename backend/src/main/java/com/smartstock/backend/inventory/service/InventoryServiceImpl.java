@@ -19,12 +19,18 @@ import com.smartstock.backend.inventory.mapper.InventoryMapper;
 import com.smartstock.backend.inventory.repository.InventoryBalanceRepository;
 import com.smartstock.backend.inventory.repository.StockMovementProjection;
 import com.smartstock.backend.inventory.repository.StockMovementRepository;
+import com.smartstock.backend.kafka.DomainEventEnvelope;
+import com.smartstock.backend.kafka.PostCommitEventPublisher;
+import com.smartstock.backend.kafka.SmartStockTopics;
+import com.smartstock.backend.kafka.event.InventoryLowStockEvent;
+import com.smartstock.backend.kafka.event.InventoryUpdatedEvent;
 import com.smartstock.backend.product.entity.Product;
 import com.smartstock.backend.product.repository.ProductRepository;
 import com.smartstock.backend.purchasing.port.InventoryReceivingResult;
 import com.smartstock.backend.purchasing.port.PurchaseReceiptLine;
 import com.smartstock.backend.sales.port.SaleStockLine;
 import com.smartstock.backend.sales.port.SaleReturnStockLine;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -53,6 +59,7 @@ public class InventoryServiceImpl implements InventoryService {
     private final StockMovementRepository stockMovementRepository;
     private final ProductRepository productRepository;
     private final InventoryMapper inventoryMapper;
+    private final PostCommitEventPublisher eventPublisher;
 
     public InventoryServiceImpl(
         InventoryBalanceRepository inventoryBalanceRepository,
@@ -60,10 +67,28 @@ public class InventoryServiceImpl implements InventoryService {
         ProductRepository productRepository,
         InventoryMapper inventoryMapper
     ) {
+        this(
+            inventoryBalanceRepository,
+            stockMovementRepository,
+            productRepository,
+            inventoryMapper,
+            PostCommitEventPublisher.noop()
+        );
+    }
+
+    @Autowired
+    public InventoryServiceImpl(
+        InventoryBalanceRepository inventoryBalanceRepository,
+        StockMovementRepository stockMovementRepository,
+        ProductRepository productRepository,
+        InventoryMapper inventoryMapper,
+        PostCommitEventPublisher eventPublisher
+    ) {
         this.inventoryBalanceRepository = inventoryBalanceRepository;
         this.stockMovementRepository = stockMovementRepository;
         this.productRepository = productRepository;
         this.inventoryMapper = inventoryMapper;
+        this.eventPublisher = eventPublisher != null ? eventPublisher : PostCommitEventPublisher.noop();
     }
 
     @Override
@@ -174,7 +199,7 @@ public class InventoryServiceImpl implements InventoryService {
         }
         inventoryBalanceRepository.save(balance);
 
-        StockMovement movement = stockMovementRepository.save(new StockMovement(
+        StockMovement movementToSave = new StockMovement(
             product,
             actor.getId(),
             movementType,
@@ -186,10 +211,13 @@ public class InventoryServiceImpl implements InventoryService {
             reason,
             key,
             requestHash
-        ));
-        StockMovementResponse response = stockMovementRepository.findProjectionById(movement.getId())
+        );
+        StockMovement movement = stockMovementRepository.save(movementToSave);
+        StockMovement effectiveMovement = movement != null ? movement : movementToSave;
+        publishInventoryEvents(product, balance, effectiveMovement);
+        StockMovementResponse response = stockMovementRepository.findProjectionById(effectiveMovement.getId())
             .map(inventoryMapper::toResponse)
-            .orElseGet(() -> inventoryMapper.toResponse(movement, actor.getUsername()));
+            .orElseGet(() -> inventoryMapper.toResponse(effectiveMovement, actor.getUsername()));
         return new InventoryAdjustmentResult(response, false);
     }
 
@@ -239,7 +267,7 @@ public class InventoryServiceImpl implements InventoryService {
             validateResultingQuantity(after);
             balance.increaseOnHand(entry.getValue());
             inventoryBalanceRepository.save(balance);
-            stockMovementRepository.save(new StockMovement(
+            StockMovement movementToSave = new StockMovement(
                 product,
                 receivedByUserId,
                 StockMovementType.PURCHASE_RECEIPT,
@@ -251,7 +279,9 @@ public class InventoryServiceImpl implements InventoryService {
                 "Goods receipt for purchase order " + purchaseOrderId,
                 null,
                 null
-            ));
+            );
+            StockMovement savedMovement = stockMovementRepository.save(movementToSave);
+            publishInventoryEvents(product, balance, savedMovement != null ? savedMovement : movementToSave);
             resultingOnHand.put(entry.getKey(), after);
         }
         return new InventoryReceivingResult(resultingOnHand);
@@ -298,7 +328,7 @@ public class InventoryServiceImpl implements InventoryService {
             validateResultingQuantity(after);
             balance.decreaseOnHand(entry.getValue());
             inventoryBalanceRepository.save(balance);
-            stockMovementRepository.save(new StockMovement(
+            StockMovement movementToSave = new StockMovement(
                 product,
                 performedByUserId,
                 StockMovementType.SALE,
@@ -310,7 +340,9 @@ public class InventoryServiceImpl implements InventoryService {
                 "Sale " + saleId,
                 null,
                 null
-            ));
+            );
+            StockMovement savedMovement = stockMovementRepository.save(movementToSave);
+            publishInventoryEvents(product, balance, savedMovement != null ? savedMovement : movementToSave);
         }
     }
 
@@ -346,7 +378,7 @@ public class InventoryServiceImpl implements InventoryService {
             validateResultingQuantity(after);
             balance.increaseOnHand(entry.getValue());
             inventoryBalanceRepository.save(balance);
-            stockMovementRepository.save(new StockMovement(
+            StockMovement movementToSave = new StockMovement(
                 product,
                 performedByUserId,
                 StockMovementType.SALE_RETURN,
@@ -358,7 +390,68 @@ public class InventoryServiceImpl implements InventoryService {
                 "Sales return " + salesReturnId,
                 null,
                 null
-            ));
+            );
+            StockMovement savedMovement = stockMovementRepository.save(movementToSave);
+            publishInventoryEvents(product, balance, savedMovement != null ? savedMovement : movementToSave);
+        }
+    }
+
+    private void publishInventoryEvents(Product product, InventoryBalance balance, StockMovement movement) {
+        String aggregateId = String.valueOf(product.getId());
+        eventPublisher.publish(
+            SmartStockTopics.INVENTORY_UPDATED,
+            aggregateId,
+            DomainEventEnvelope.of(
+                "INVENTORY_UPDATED",
+                SmartStockTopics.INVENTORY_UPDATED,
+                "PRODUCT",
+                aggregateId,
+                new InventoryUpdatedEvent(
+                    movement.getId(),
+                    product.getId(),
+                    product.getSku(),
+                    product.getName(),
+                    movement.getMovementType().name(),
+                    movement.getQuantity(),
+                    movement.getQuantityBefore(),
+                    movement.getQuantityAfter(),
+                    product.getReorderLevel(),
+                    movement.getReferenceType(),
+                    movement.getReferenceId(),
+                    movement.getPerformedBy()
+                )
+            )
+        );
+        BigDecimal reorderLevel = product.getReorderLevel();
+        if (movement.getQuantityAfter().compareTo(movement.getQuantityBefore()) < 0
+            && reorderLevel != null
+            && movement.getQuantityAfter().compareTo(reorderLevel) <= 0) {
+            BigDecimal reserved = balance.getQuantityReserved() == null
+                ? BigDecimal.ZERO.setScale(MAX_QUANTITY_SCALE)
+                : balance.getQuantityReserved();
+            eventPublisher.publish(
+                SmartStockTopics.INVENTORY_LOW_STOCK,
+                aggregateId,
+                DomainEventEnvelope.of(
+                    "INVENTORY_LOW_STOCK",
+                    SmartStockTopics.INVENTORY_LOW_STOCK,
+                    "PRODUCT",
+                    aggregateId,
+                    new InventoryLowStockEvent(
+                        product.getId(),
+                        product.getSku(),
+                        product.getName(),
+                        movement.getQuantityAfter(),
+                        reserved,
+                        movement.getQuantityAfter().subtract(reserved),
+                        reorderLevel,
+                        movement.getQuantityAfter().signum() == 0,
+                        movement.getMovementType().name(),
+                        movement.getReferenceType(),
+                        movement.getReferenceId()
+                    )
+                )
+            );
         }
     }
 
