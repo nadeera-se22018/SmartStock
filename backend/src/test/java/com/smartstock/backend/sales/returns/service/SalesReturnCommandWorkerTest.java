@@ -34,16 +34,20 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -221,6 +225,67 @@ class SalesReturnCommandWorkerTest {
         assertEquals("drawer 1", result.refund().referenceNumber());
         verify(auditLogWriter).write(eq(ACTOR_ID), eq("SALE_REFUND_RECORDED"), eq("SALES_RETURN_REFUND"),
             eq(101L), any());
+    }
+
+    @Test
+    void identicalRefundRetryReturnsExistingRefundWithoutWritingAgain() {
+        SalesReturn existingReturn = new SalesReturn(
+            sale, actor, "RET-existing", "damaged", amount("10.0000"), null, null
+        );
+        ReflectionTestUtils.setField(existingReturn, "id", RETURN_ID);
+        Refund existingRefund = new Refund(
+            existingReturn, actor, "RF-existing", PaymentMethod.CASH, amount("10.0000"),
+            "register-1", KEY, "refund-hash"
+        );
+        ReflectionTestUtils.setField(existingRefund, "id", 101L);
+        when(refundRepository.findDetailedByIdempotencyKey(KEY)).thenReturn(Optional.of(existingRefund));
+
+        var result = worker.recordRefund(
+            SALE_ID,
+            RETURN_ID,
+            new RefundCreateRequest(PaymentMethod.CASH, amount("10.0000"), "register-1"),
+            KEY,
+            "refund-hash"
+        );
+
+        assertEquals(true, result.replayed());
+        assertEquals(101L, result.refund().id());
+        verify(refundRepository, never()).saveAndFlush(any(Refund.class));
+        verify(saleRepository, never()).saveAndFlush(sale);
+        verify(auditLogWriter, never()).write(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void inventoryFailureStopsReturnFinalizationInsideTransactionalCommand() throws NoSuchMethodException {
+        Transactional transaction = SalesReturnCommandWorker.class
+            .getMethod(
+                "createReturn",
+                Long.class,
+                SalesReturnCreateRequest.class,
+                String.class,
+                String.class
+            )
+            .getAnnotation(Transactional.class);
+
+        assertNotNull(transaction);
+        assertEquals(Propagation.REQUIRED, transaction.propagation());
+
+        doThrow(new IllegalStateException("inventory unavailable"))
+            .when(inventoryPort)
+            .restoreForReturn(eq(RETURN_ID), eq(ACTOR_ID), any());
+
+        assertThrows(IllegalStateException.class, () -> worker.createReturn(
+            SALE_ID,
+            new SalesReturnCreateRequest("restock", List.of(new SalesReturnItemRequest(
+                SALE_ITEM_ID, amount("1.0000"), ReturnDisposition.RESTOCK
+            ))),
+            KEY,
+            "return-hash"
+        ));
+
+        verify(salesReturnRepository).saveAndFlush(any(SalesReturn.class));
+        verify(saleRepository, never()).saveAndFlush(sale);
+        verify(auditLogWriter, never()).write(any(), any(), any(), any(), any());
     }
 
     private BigDecimal amount(String value) {

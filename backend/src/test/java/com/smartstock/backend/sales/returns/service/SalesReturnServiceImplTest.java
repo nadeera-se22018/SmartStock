@@ -2,9 +2,12 @@ package com.smartstock.backend.sales.returns.service;
 
 import com.smartstock.backend.auth.entity.User;
 import com.smartstock.backend.common.exception.DuplicateResourceException;
+import com.smartstock.backend.sales.entity.PaymentMethod;
 import com.smartstock.backend.sales.entity.Sale;
+import com.smartstock.backend.sales.returns.dto.RefundCreateRequest;
 import com.smartstock.backend.sales.returns.dto.SalesReturnCreateRequest;
 import com.smartstock.backend.sales.returns.dto.SalesReturnItemRequest;
+import com.smartstock.backend.sales.returns.entity.Refund;
 import com.smartstock.backend.sales.returns.entity.ReturnDisposition;
 import com.smartstock.backend.sales.returns.entity.SalesReturn;
 import com.smartstock.backend.sales.returns.mapper.SalesReturnMapper;
@@ -24,6 +27,8 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -71,6 +76,33 @@ class SalesReturnServiceImplTest {
             org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 
+    @Test
+    void identicalRefundRetryReturnsStoredResultWithoutRunningCommandAgain() {
+        RefundCreateRequest request = refundRequest("5.0000");
+        when(refundRepository.findDetailedByIdempotencyKey(KEY))
+            .thenReturn(Optional.of(previousRefund(request)));
+
+        var result = service.recordRefund(44L, 91L, request, KEY);
+
+        assertTrue(result.replayed());
+        assertEquals(101L, result.refund().id());
+        verify(commandWorker, never()).recordRefund(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void refundKeyCannotBeReusedForDifferentPayload() {
+        RefundCreateRequest originalRequest = refundRequest("5.0000");
+        when(refundRepository.findDetailedByIdempotencyKey(KEY))
+            .thenReturn(Optional.of(previousRefund(originalRequest)));
+
+        assertThrows(
+            DuplicateResourceException.class,
+            () -> service.recordRefund(44L, 91L, refundRequest("6.0000"), KEY)
+        );
+
+        verify(commandWorker, never()).recordRefund(any(), any(), any(), any(), any());
+    }
+
     private SalesReturn previousReturn() {
         User actor = new User("sales", "sales@example.test", "hash", "Sales", "Staff");
         ReflectionTestUtils.setField(actor, "id", 41L);
@@ -91,5 +123,25 @@ class SalesReturnServiceImplTest {
         return new SalesReturnCreateRequest(reason, List.of(new SalesReturnItemRequest(
             77L, BigDecimal.ONE.setScale(4), ReturnDisposition.RESTOCK
         )));
+    }
+
+    private Refund previousRefund(RefundCreateRequest request) {
+        SalesReturn priorReturn = previousReturn();
+        Refund previous = new Refund(
+            priorReturn,
+            priorReturn.getProcessedBy(),
+            "RF-existing",
+            request.paymentMethod(),
+            request.amount(),
+            request.referenceNumber(),
+            KEY,
+            new SalesReturnRequestHasher().hashRefund(91L, request)
+        );
+        ReflectionTestUtils.setField(previous, "id", 101L);
+        return previous;
+    }
+
+    private RefundCreateRequest refundRequest(String amount) {
+        return new RefundCreateRequest(PaymentMethod.CASH, new BigDecimal(amount), "drawer-1");
     }
 }
