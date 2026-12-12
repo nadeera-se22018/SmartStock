@@ -56,5 +56,6 @@ class ReportingPeriodGeneratorTest {
 
         assertEquals("2026-06-15", generator.bucketKeyFor(lateUtc, ZoneId.of("UTC"), TrendGranularity.DAY));
         assertEquals("2026-06-16", generator.bucketKeyFor(lateUtc, ZoneId.of("Asia/Colombo"), TrendGranularity.DAY));
+        assertEquals("2026-06", generator.bucketKeyFor(lateUtc, ZoneId.of("Asia/Colombo"), TrendGranularity.MONTH));
     }
 }

@@ -3,11 +3,15 @@ package com.smartstock.backend.reporting.export;
 import com.smartstock.backend.common.exception.BusinessRuleException;
 import com.smartstock.backend.common.exception.ErrorCode;
 import com.smartstock.backend.common.exception.FeatureNotImplementedException;
+import com.smartstock.backend.common.exception.InvalidRequestException;
 import com.smartstock.backend.reporting.dto.common.ReportFormat;
 import com.smartstock.backend.reporting.dto.common.StockStatus;
 import com.smartstock.backend.reporting.dto.report.LowStockCriteria;
 import com.smartstock.backend.reporting.dto.report.LowStockProductRowResponse;
 import com.smartstock.backend.reporting.dto.report.PurchaseHistoryCriteria;
+import com.smartstock.backend.reporting.dto.report.SalesReturnReportCriteria;
+import com.smartstock.backend.reporting.dto.report.StockMovementReportCriteria;
+import com.smartstock.backend.reporting.dto.report.SupplierTransactionCriteria;
 import com.smartstock.backend.reporting.export.ReportExportService.ExportResult;
 import com.smartstock.backend.reporting.repository.InventoryReportQueryRepository;
 import com.smartstock.backend.reporting.repository.PurchasingReportQueryRepository;
@@ -25,6 +29,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.io.ByteArrayOutputStream;
@@ -40,7 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -101,6 +108,7 @@ class ReportExportServiceTest {
         assertTrue(csv.contains("SKU-3,Bread"));
         verify(inventoryReportQueryRepository).findLowStockProducts(eq(criteria), eq(PageRequest.of(0, 2, expectedSort)));
         verify(inventoryReportQueryRepository).findLowStockProducts(eq(criteria), eq(PageRequest.of(1, 2, expectedSort)));
+        verify(transactionManager, atLeast(3)).getTransaction(argThat(TransactionDefinition::isReadOnly));
     }
 
     @Test
@@ -114,12 +122,37 @@ class ReportExportServiceTest {
     }
 
     @Test
-    void rejectsPdfOnCsvOnlyReportsWithNotImplemented() {
-        PurchaseHistoryCriteria criteria = new PurchaseHistoryCriteria(
+    void rejectsPdfExceedingRowCapBeforeRendering() {
+        LowStockCriteria criteria = new LowStockCriteria(null, null, false, null, null, null);
+        when(inventoryReportQueryRepository.countLowStockProducts(criteria)).thenReturn(2001L);
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+            () -> service.exportLowStock(criteria, ReportFormat.PDF));
+        assertEquals(ErrorCode.REPORT_EXPORT_LIMIT_EXCEEDED.name(), ex.getCode());
+    }
+
+    @Test
+    void rejectsPdfOnAllFourCsvOnlyReportsWithNotImplemented() {
+        PurchaseHistoryCriteria purchaseCriteria = new PurchaseHistoryCriteria(
             LocalDate.of(2026, 6, 1), LocalDate.of(2026, 6, 15), null, null, null, null, null
         );
         assertThrows(FeatureNotImplementedException.class,
-            () -> service.exportPurchaseHistory(criteria, ReportFormat.PDF));
+            () -> service.exportPurchaseHistory(purchaseCriteria, ReportFormat.PDF));
+        assertThrows(FeatureNotImplementedException.class,
+            () -> service.exportSupplierTransactions(
+                new SupplierTransactionCriteria(null, null, null, null, null, null, null), ReportFormat.PDF));
+        assertThrows(FeatureNotImplementedException.class,
+            () -> service.exportSalesReturns(
+                new SalesReturnReportCriteria(null, null, null, null, null, null, null, null, null), ReportFormat.PDF));
+        assertThrows(FeatureNotImplementedException.class,
+            () -> service.exportStockMovements(
+                new StockMovementReportCriteria(null, null, null, null, null, null, null, null, null), ReportFormat.PDF));
+    }
+
+    @Test
+    void rejectsMissingFormatParameter() {
+        assertThrows(InvalidRequestException.class,
+            () -> service.exportSalesSummary(null, null, null, null, null));
     }
 
     private LowStockProductRowResponse row(Long id, String sku, String name) {

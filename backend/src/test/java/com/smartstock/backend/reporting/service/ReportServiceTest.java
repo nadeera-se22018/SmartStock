@@ -123,4 +123,30 @@ class ReportServiceTest {
         assertEquals(new BigDecimal("0.0000"), report.grossProfitEstimate());
         assertEquals(new BigDecimal("0.0000"), report.grossMarginPercent());
     }
+
+    @Test
+    void grossProfitProducesNegativeTotalsWhenPriorPeriodReturnsExceedSalesAndZeroFillsEmptyDays() {
+        when(businessSettingsRepository.findFirstByOrderByIdAsc()).thenReturn(Optional.empty());
+        when(salesReportQueryRepository.fetchHourlyGrossProfit(any(), any(), org.mockito.ArgumentMatchers.eq(3L)))
+            .thenReturn(List.of(
+                new TimeBucketGrossProfitMetrics(
+                    Instant.parse("2026-06-01T10:00:00Z"),
+                    new BigDecimal("0.0000"),
+                    new BigDecimal("300.0000"),
+                    new BigDecimal("0.0000"),
+                    new BigDecimal("0.0000")
+                )
+            ));
+
+        GrossProfitReportResponse report = service.getGrossProfitSummary(
+            LocalDate.of(2026, 6, 1), LocalDate.of(2026, 6, 2), TrendGranularity.DAY, "UTC", 3L
+        );
+
+        assertEquals(3L, report.categoryId());
+        assertEquals(2, report.periods().size());
+        assertEquals(new BigDecimal("-300.0000"), report.periods().get(0).grossProfitEstimate());
+        assertEquals(new BigDecimal("0.0000"), report.periods().get(1).grossProfitEstimate());
+        assertEquals(new BigDecimal("-300.0000"), report.netRevenueExTax());
+        assertEquals(new BigDecimal("-300.0000"), report.grossProfitEstimate());
+    }
 }

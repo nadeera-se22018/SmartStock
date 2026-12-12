@@ -63,6 +63,8 @@ class DashboardControllerTest {
     void unauthenticatedRequestReturns401() throws Exception {
         mockMvc.perform(get("/api/dashboard"))
             .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/dashboard/sales-trends"))
+            .andExpect(status().isUnauthorized());
     }
 
     @Test
@@ -85,8 +87,11 @@ class DashboardControllerTest {
     @WithMockUser(roles = "MANAGER")
     void managerCanViewDashboard() throws Exception {
         when(dashboardService.getDashboard(any(), any(), any(), any())).thenReturn(sampleDashboard());
+        when(dashboardService.getSalesTrends(any(), any(), any(), any())).thenReturn(sampleTrend());
 
         mockMvc.perform(get("/api/dashboard"))
+            .andExpect(status().isOk());
+        mockMvc.perform(get("/api/dashboard/sales-trends"))
             .andExpect(status().isOk());
     }
 

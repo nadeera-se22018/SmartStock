@@ -42,4 +42,15 @@ class CsvReportWriterTest {
             out.toString()
         );
     }
+
+    @Test
+    void quotesFormulaCellContainingCommaAndQuotesAndPreservesUtf8AndPrimitives() throws Exception {
+        StringWriter out = new StringWriter();
+        writer.writeRow(out, Arrays.asList("=EVIL(\"a,b\")", "\rCR", "Café — naïve", -10, true));
+
+        assertEquals(
+            "\"'=EVIL(\"\"a,b\"\")\",\"'\rCR\",Café — naïve,-10,true\r\n",
+            out.toString()
+        );
+    }
 }

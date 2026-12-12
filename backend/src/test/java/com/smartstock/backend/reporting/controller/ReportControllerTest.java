@@ -90,18 +90,27 @@ class ReportControllerTest {
         when(reportService.getInventoryStock(any())).thenReturn(sampleInventoryReport());
         when(reportService.getLowStockProducts(any())).thenReturn(new PageResponse<>(List.of(), 0, 20, 0, 0));
         when(reportService.getStockMovements(any())).thenReturn(new PageResponse<>(List.of(), 0, 20, 0, 0));
+        when(reportExportService.exportInventoryStock(any(), eq(ReportFormat.CSV))).thenReturn(new ExportResult(
+            "inventory-stock-2026-06-15.csv",
+            ReportExportService.TEXT_CSV_UTF8,
+            out -> out.write("SKU\r\n".getBytes(StandardCharsets.UTF_8))
+        ));
 
         mockMvc.perform(get("/api/reports/inventory-stock")).andExpect(status().isOk());
         mockMvc.perform(get("/api/reports/low-stock")).andExpect(status().isOk());
         mockMvc.perform(get("/api/reports/stock-movements")).andExpect(status().isOk());
+        mockMvc.perform(get("/api/reports/inventory-stock/export").param("format", "CSV"))
+            .andExpect(status().isOk());
 
         for (String forbiddenPath : List.of(
             "/api/reports/sales-summary",
             "/api/reports/product-sales",
+            "/api/reports/product-sales/export?format=CSV",
             "/api/reports/purchase-history",
             "/api/reports/supplier-transactions",
             "/api/reports/sales-returns",
             "/api/reports/gross-profit",
+            "/api/reports/gross-profit/export?format=PDF",
             "/api/reports/sales-summary/export?format=CSV"
         )) {
             mockMvc.perform(get(forbiddenPath))
@@ -117,6 +126,7 @@ class ReportControllerTest {
             "/api/reports/sales-summary",
             "/api/reports/product-sales",
             "/api/reports/inventory-stock",
+            "/api/reports/inventory-stock/export?format=CSV",
             "/api/reports/low-stock",
             "/api/reports/purchase-history",
             "/api/reports/supplier-transactions",
