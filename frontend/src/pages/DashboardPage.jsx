@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { clearAuthToken, getAuthToken, setAuthToken } from '../api/authStorage';
-import { fetchDashboard, fetchSalesTrends } from '../api/dashboardApi';
+import { fetchAiInsights, fetchDashboard, fetchSalesTrends } from '../api/dashboardApi';
+import { AiPredictorPanel } from '../components/AiPredictorPanel';
 import { AppHeader } from '../components/AppHeader';
 import { AuthTokenModal } from '../components/AuthTokenModal';
 import { FilterBar } from '../components/FilterBar';
@@ -8,6 +9,7 @@ import { KpiGrid } from '../components/KpiGrid';
 import { RecentTransactionsFeed } from '../components/RecentTransactionsFeed';
 import { SalesTrendPanel } from '../components/SalesTrendPanel';
 import { ErrorBanner } from '../components/StateViews';
+import { buildClientFallbackInsights } from '../utils/aiFallback';
 import { detectBrowserTimezone, getPresetDateRange } from '../utils/formatters';
 
 export function DashboardPage() {
@@ -27,11 +29,16 @@ export function DashboardPage() {
 
   const [dashboard, setDashboard] = useState(null);
   const [trends, setTrends] = useState(null);
+  const [aiInsights, setAiInsights] = useState(null);
+  const [forecastDays, setForecastDays] = useState(7);
   const [dashboardLoading, setDashboardLoading] = useState(true);
   const [trendsLoading, setTrendsLoading] = useState(true);
+  const [aiLoading, setAiLoading] = useState(true);
   const [dashboardError, setDashboardError] = useState(null);
   const [trendsError, setTrendsError] = useState(null);
+  const [aiError, setAiError] = useState(null);
   const [reloadCounter, setReloadCounter] = useState(0);
+  const [aiReloadCounter, setAiReloadCounter] = useState(0);
 
   const validationError = useMemo(() => {
     if (filters.from && filters.to && filters.from > filters.to) {
@@ -90,6 +97,32 @@ export function DashboardPage() {
     }
   }, []);
 
+  const loadAiInsights = useCallback(async (currentFilters, horizonDays, signal) => {
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const data = await fetchAiInsights({
+        from: currentFilters.from,
+        to: currentFilters.to,
+        timezone: currentFilters.timezone,
+        forecastDays: horizonDays,
+        signal,
+      });
+      if (!signal?.aborted) {
+        setAiInsights(data);
+      }
+    } catch (error) {
+      if (error?.name !== 'AbortError' && !signal?.aborted) {
+        setAiInsights(null);
+        setAiError(error);
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setAiLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (validationError) {
       return undefined;
@@ -99,6 +132,25 @@ export function DashboardPage() {
     loadTrends(filters, controller.signal);
     return () => controller.abort();
   }, [filters, token, reloadCounter, validationError, loadDashboard, loadTrends]);
+
+  useEffect(() => {
+    if (validationError) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    loadAiInsights(filters, forecastDays, controller.signal);
+    return () => controller.abort();
+  }, [
+    filters.from,
+    filters.to,
+    filters.timezone,
+    forecastDays,
+    token,
+    reloadCounter,
+    aiReloadCounter,
+    validationError,
+    loadAiInsights,
+  ]);
 
   const handleDateChange = (field, value) => {
     setActivePreset(null);
@@ -135,6 +187,10 @@ export function DashboardPage() {
     loadTrends(filters);
   };
 
+  const handleRetryAi = () => {
+    setAiReloadCounter((count) => count + 1);
+  };
+
   const handleSaveToken = (nextToken) => {
     const saved = setAuthToken(nextToken);
     setToken(saved || null);
@@ -148,7 +204,18 @@ export function DashboardPage() {
 
   const currencyCode = dashboard?.metadata?.currencyCode || trends?.metadata?.currencyCode || 'USD';
   const effectiveTimezone = dashboard?.metadata?.timezone || filters.timezone;
-  const isAnyLoading = dashboardLoading || trendsLoading;
+  const isAnyLoading = dashboardLoading || trendsLoading || aiLoading;
+
+  const useClientFallback = Boolean(aiError && !aiInsights && (dashboard || trends));
+  const effectiveAiData = useMemo(() => {
+    if (aiInsights) {
+      return aiInsights;
+    }
+    if (useClientFallback) {
+      return buildClientFallbackInsights({ dashboard, trends, forecastDays });
+    }
+    return null;
+  }, [aiInsights, useClientFallback, dashboard, trends, forecastDays]);
 
   return (
     <div className="app-shell">
@@ -199,6 +266,17 @@ export function DashboardPage() {
           kpis={dashboard?.kpis}
           currencyCode={currencyCode}
           isLoading={dashboardLoading}
+        />
+
+        <AiPredictorPanel
+          data={effectiveAiData}
+          forecastDays={forecastDays}
+          currencyCode={currencyCode}
+          isLoading={aiLoading}
+          isFallback={useClientFallback}
+          fallbackReason={aiError?.message}
+          onForecastDaysChange={setForecastDays}
+          onRetryLive={handleRetryAi}
         />
 
         <div className="dashboard-columns">

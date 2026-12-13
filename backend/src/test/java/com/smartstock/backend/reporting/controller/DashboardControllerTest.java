@@ -4,8 +4,10 @@ import com.smartstock.backend.common.exception.GlobalExceptionHandler;
 import com.smartstock.backend.common.exception.InvalidRequestException;
 import com.smartstock.backend.reporting.dto.common.ReportMetadataResponse;
 import com.smartstock.backend.reporting.dto.common.TrendGranularity;
+import com.smartstock.backend.reporting.dto.dashboard.AiInsightsResponse;
 import com.smartstock.backend.reporting.dto.dashboard.DashboardKpiResponse;
 import com.smartstock.backend.reporting.dto.dashboard.DashboardResponse;
+import com.smartstock.backend.reporting.dto.dashboard.DemandProjectionResponse;
 import com.smartstock.backend.reporting.dto.dashboard.SalesTrendResponse;
 import com.smartstock.backend.reporting.service.DashboardService;
 import com.smartstock.backend.security.JwtAuthenticationFilter;
@@ -65,6 +67,8 @@ class DashboardControllerTest {
             .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/dashboard/sales-trends"))
             .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/dashboard/ai-insights"))
+            .andExpect(status().isUnauthorized());
     }
 
     @Test
@@ -81,6 +85,12 @@ class DashboardControllerTest {
         mockMvc.perform(get("/api/dashboard/sales-trends").param("groupBy", "WEEK"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.groupBy").value("WEEK"));
+
+        when(dashboardService.getAiInsights(any(), any(), any(), any())).thenReturn(sampleAiInsights());
+        mockMvc.perform(get("/api/dashboard/ai-insights").param("forecastDays", "14"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.forecastDays").value(14))
+            .andExpect(jsonPath("$.demandProjection.trendDirection").value("UP"));
     }
 
     @Test
@@ -92,6 +102,10 @@ class DashboardControllerTest {
         mockMvc.perform(get("/api/dashboard"))
             .andExpect(status().isOk());
         mockMvc.perform(get("/api/dashboard/sales-trends"))
+            .andExpect(status().isOk());
+
+        when(dashboardService.getAiInsights(any(), any(), any(), any())).thenReturn(sampleAiInsights());
+        mockMvc.perform(get("/api/dashboard/ai-insights"))
             .andExpect(status().isOk());
     }
 
@@ -105,6 +119,10 @@ class DashboardControllerTest {
         mockMvc.perform(get("/api/dashboard/sales-trends"))
             .andExpect(status().isForbidden())
             .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
+
+        mockMvc.perform(get("/api/dashboard/ai-insights"))
+            .andExpect(status().isForbidden())
+            .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
     }
 
     @Test
@@ -115,6 +133,10 @@ class DashboardControllerTest {
             .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
 
         mockMvc.perform(get("/api/dashboard/sales-trends"))
+            .andExpect(status().isForbidden())
+            .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
+
+        mockMvc.perform(get("/api/dashboard/ai-insights"))
             .andExpect(status().isForbidden())
             .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
     }
@@ -152,6 +174,23 @@ class DashboardControllerTest {
                 LocalDate.of(2026, 5, 17), LocalDate.of(2026, 6, 15), "UTC", "USD"
             ),
             TrendGranularity.WEEK,
+            List.of()
+        );
+    }
+
+    private AiInsightsResponse sampleAiInsights() {
+        return new AiInsightsResponse(
+            new ReportMetadataResponse(
+                Instant.parse("2026-06-15T10:00:00Z"),
+                LocalDate.of(2026, 5, 17), LocalDate.of(2026, 6, 15), "UTC", "USD"
+            ),
+            14,
+            "STATISTICAL_TREND_V1",
+            new DemandProjectionResponse(
+                new BigDecimal("1400.0000"), 14L, new BigDecimal("100.0000"),
+                new BigDecimal("12.50"), "UP", "MEDIUM", 10, 30
+            ),
+            List.of(),
             List.of()
         );
     }

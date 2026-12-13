@@ -106,6 +106,25 @@ describe('DashboardPage', () => {
   it('renders KPI cards, sales trends, and recent transactions from the backend endpoints', async () => {
     setAuthToken('sample-token');
     const fetchMock = vi.fn((url) => {
+      if (String(url).includes('/api/dashboard/ai-insights')) {
+        return Promise.resolve(mockJsonResponse({
+          metadata: SAMPLE_DASHBOARD.metadata,
+          forecastDays: 7,
+          model: 'STATISTICAL_TREND_V1',
+          demandProjection: {
+            projectedRevenue: 8400,
+            projectedSalesCount: 34,
+            averageDailyRevenue: 1200,
+            trendChangePercent: 8.5,
+            trendDirection: 'UP',
+            confidenceLevel: 'MEDIUM',
+            activeSalesDays: 6,
+            observedDays: 10,
+          },
+          reorderRecommendations: [],
+          insights: [],
+        }));
+      }
       if (String(url).includes('/api/dashboard/sales-trends')) {
         return Promise.resolve(mockJsonResponse(SAMPLE_TRENDS));
       }

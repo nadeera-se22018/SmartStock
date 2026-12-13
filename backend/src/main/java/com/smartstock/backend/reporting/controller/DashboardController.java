@@ -1,6 +1,7 @@
 package com.smartstock.backend.reporting.controller;
 
 import com.smartstock.backend.reporting.dto.common.TrendGranularity;
+import com.smartstock.backend.reporting.dto.dashboard.AiInsightsResponse;
 import com.smartstock.backend.reporting.dto.dashboard.DashboardResponse;
 import com.smartstock.backend.reporting.dto.dashboard.SalesTrendResponse;
 import com.smartstock.backend.reporting.service.DashboardService;
@@ -44,5 +45,16 @@ public class DashboardController {
         @RequestParam(required = false) String timezone
     ) {
         return ResponseEntity.ok(dashboardService.getSalesTrends(from, to, groupBy, timezone));
+    }
+
+    @GetMapping("/ai-insights")
+    @PreAuthorize("hasAnyRole('ADMIN', 'MANAGER')")
+    public ResponseEntity<AiInsightsResponse> getAiInsights(
+        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
+        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+        @RequestParam(required = false) String timezone,
+        @RequestParam(required = false) Integer forecastDays
+    ) {
+        return ResponseEntity.ok(dashboardService.getAiInsights(from, to, timezone, forecastDays));
     }
 }
