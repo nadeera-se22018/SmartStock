@@ -925,3 +925,13 @@ ALTER TABLE sales_returns ADD INDEX IF NOT EXISTS idx_sales_returns_status_retur
 ALTER TABLE sales_return_refunds ADD INDEX IF NOT EXISTS idx_sales_return_refunds_refunded_at (refunded_at);
 ALTER TABLE products ADD INDEX IF NOT EXISTS idx_products_active_category_name (is_active, category_id, name);
 ALTER TABLE stock_movements ADD INDEX IF NOT EXISTS idx_stock_movements_created_id (created_at, id);
+
+CREATE TABLE IF NOT EXISTS processed_kafka_events (
+    event_id VARCHAR(64) PRIMARY KEY,
+    topic VARCHAR(120) NOT NULL,
+    event_type VARCHAR(80) NOT NULL,
+    consumer_group VARCHAR(120) NOT NULL,
+    aggregate_id VARCHAR(64) NULL,
+    processed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_processed_kafka_events_topic_processed (topic, processed_at)
+) ENGINE=InnoDB;
