@@ -13,6 +13,34 @@ docs-site/.astro/
 docs-site/dist/
 /dogfood.toml
 
+# Frontend build output, coverage, and test artifacts
+dist/
+**/dist/
+frontend/dist/
+build/
+**/build/
+coverage/
+**/coverage/
+
+# Java / Maven build output and caches
+target/
+**/target/
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+*.class
+*.jar
+*.war
+*.ear
+*.nar
+hs_err_pid*
+replay_pid*
+
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+*.local
+
 # AI assistant tools and BMad installs: per-machine, never committed
 .agent
 .agents
